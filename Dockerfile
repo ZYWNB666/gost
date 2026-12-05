@@ -28,7 +28,7 @@ RUN cd cmd/gost && \
 FROM alpine:3.23
 
 # add iptables/nftables for tun/tap
-RUN apk add --no-cache iptables nftables
+RUN apk add --no-cache ca-certificates iptables nftables
 
 WORKDIR /bin/
 

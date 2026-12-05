@@ -1,0 +1,19 @@
+# Keep existing authentication, routing and listener settings when integrating
+# these handler types into your own configuration.
+services:
+  - name: image-http
+    addr: 127.0.0.1:8080
+    handler:
+      type: http-image-cache
+      metadata:
+        imageCache.config: /etc/gost/image-cache.yaml
+    listener:
+      type: tcp
+  - name: image-socks5
+    addr: 127.0.0.1:1080
+    handler:
+      type: socks5-image-cache
+      metadata:
+        imageCache.config: /etc/gost/image-cache.yaml
+    listener:
+      type: tcp

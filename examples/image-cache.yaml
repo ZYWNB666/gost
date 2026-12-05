@@ -1,0 +1,15 @@
+# Watched automatically every 2 seconds. Duration syntax is Go syntax: 24h,
+# 30m, 48h (not 1d). Missing ttl defaults to 24h. Disabled by default.
+enabled: false
+# Final image path: /images/YYYY-MM-DD_HH/<blob-id> (Beijing time, UTC+08:00).
+directory: /images
+ttl: 24h
+caCertFile: /etc/gost/certs/gost-ca.crt
+caKeyFile: /etc/gost/certs/gost-ca.key
+# Larger files still download normally, but are not cached.
+maxFileSize: 33554432
+# Atomically replace <directory>/stats.json every 5s; minimum 1s.
+statsInterval: 5s
+# Per-request cache events use INFO; failures still use WARN when false.
+# Set GOST's main log.level to info or lower to see INFO events.
+logRequests: true

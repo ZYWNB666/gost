@@ -1,6 +1,9 @@
 package main
 
 import (
+	// Register the optional disk-backed image cache proxy handlers.
+	_ "github.com/go-gost/gost/internal/imagecache/handler"
+
 	// Register connectors
 	_ "github.com/go-gost/x/connector/direct"
 	_ "github.com/go-gost/x/connector/forward"
@@ -103,9 +106,9 @@ import (
 	_ "github.com/go-gost/x/listener/rudp"
 	_ "github.com/go-gost/x/listener/runix"
 	_ "github.com/go-gost/x/listener/serial"
-	_ "github.com/go-gost/x/listener/stdio"
 	_ "github.com/go-gost/x/listener/ssh"
 	_ "github.com/go-gost/x/listener/sshd"
+	_ "github.com/go-gost/x/listener/stdio"
 	_ "github.com/go-gost/x/listener/tap"
 	_ "github.com/go-gost/x/listener/tcp"
 	_ "github.com/go-gost/x/listener/tls"
