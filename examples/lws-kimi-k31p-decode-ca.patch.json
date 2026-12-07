@@ -1,0 +1,103 @@
+[
+  {
+    "op": "test",
+    "path": "/metadata/uid",
+    "value": "0bfe7f6f-c5c9-4d56-b45d-e877d4db015f"
+  },
+  {
+    "op": "test",
+    "path": "/metadata/generation",
+    "value": 9
+  },
+  {
+    "op": "test",
+    "path": "/spec/leaderWorkerTemplate/leaderTemplate/spec/containers/1/name",
+    "value": "vllm"
+  },
+  {
+    "op": "add",
+    "path": "/spec/leaderWorkerTemplate/leaderTemplate/spec/initContainers",
+    "value": [
+      {
+        "name": "gost-ca-bundle",
+        "image": "harbor-beast04.magikcloud.cn/library/vllm-openai:k31-6e6ea447dd-pr3135-cover-tile-sxb",
+        "command": [
+          "python3",
+          "-c"
+        ],
+        "args": [
+          "from pathlib import Path\nimport ssl\nimport certifi\n\n# Keep both the system and Python CA roots, including internal CAs.\nsources = [\n    Path(\"/usr/lib/ssl/cert.pem\"),\n    Path(certifi.where()),\n    Path(\"/gost-ca/gost-ca.crt\"),\n]\nbundle = b\"\\n\".join(p.read_bytes().rstrip() for p in sources) + b\"\\n\"\ntarget = Path(\"/trust/ca-bundle.crt\")\ntarget.write_bytes(bundle)\ntarget.chmod(0o644)\nssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=str(target))\nprint(\"GOST CA bundle ready\")\n"
+        ],
+        "volumeMounts": [
+          {
+            "name": "gost-ca-source",
+            "mountPath": "/gost-ca",
+            "readOnly": true
+          },
+          {
+            "name": "gost-ca-trust",
+            "mountPath": "/trust"
+          }
+        ],
+        "imagePullPolicy": "IfNotPresent"
+      }
+    ]
+  },
+  {
+    "op": "add",
+    "path": "/spec/leaderWorkerTemplate/leaderTemplate/spec/volumes/-",
+    "value": {
+      "name": "gost-ca-source",
+      "configMap": {
+        "name": "gost-ca",
+        "items": [
+          {
+            "key": "gost-ca.crt",
+            "path": "gost-ca.crt"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/leaderWorkerTemplate/leaderTemplate/spec/volumes/-",
+    "value": {
+      "name": "gost-ca-trust",
+      "emptyDir": {}
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/leaderWorkerTemplate/leaderTemplate/spec/containers/1/env/-",
+    "value": {
+      "name": "REQUESTS_CA_BUNDLE",
+      "value": "/trust/ca-bundle.crt"
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/leaderWorkerTemplate/leaderTemplate/spec/containers/1/env/-",
+    "value": {
+      "name": "SSL_CERT_FILE",
+      "value": "/trust/ca-bundle.crt"
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/leaderWorkerTemplate/leaderTemplate/spec/containers/1/env/-",
+    "value": {
+      "name": "CURL_CA_BUNDLE",
+      "value": "/trust/ca-bundle.crt"
+    }
+  },
+  {
+    "op": "add",
+    "path": "/spec/leaderWorkerTemplate/leaderTemplate/spec/containers/1/volumeMounts/-",
+    "value": {
+      "name": "gost-ca-trust",
+      "mountPath": "/trust",
+      "readOnly": true
+    }
+  }
+]

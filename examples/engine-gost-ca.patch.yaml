@@ -1,0 +1,57 @@
+# Strategic merge patch for an existing Deployment.
+# Replace ENGINE_CONTAINER_NAME with the existing application container name.
+# Replace ENGINE_IMAGE with that container's current image (including tag/digest).
+# Create ConfigMap gost-ca in the same namespace with key gost-ca.crt first.
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: gost-ca-bundle
+          image: ENGINE_IMAGE
+          command: ["python3", "-c"]
+          args:
+            - |
+              from pathlib import Path
+              import ssl
+              import certifi
+
+              # Keep both the system and Python CA roots, including internal CAs.
+              sources = [
+                  Path("/usr/lib/ssl/cert.pem"),
+                  Path(certifi.where()),
+                  Path("/gost-ca/gost-ca.crt"),
+              ]
+              bundle = b"\n".join(p.read_bytes().rstrip() for p in sources) + b"\n"
+              target = Path("/trust/ca-bundle.crt")
+              target.write_bytes(bundle)
+              target.chmod(0o644)
+              ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=str(target))
+              print("GOST CA bundle ready")
+          volumeMounts:
+            - name: gost-ca-source
+              mountPath: /gost-ca
+              readOnly: true
+            - name: gost-ca-trust
+              mountPath: /trust
+      containers:
+        - name: ENGINE_CONTAINER_NAME
+          env:
+            - name: REQUESTS_CA_BUNDLE
+              value: /trust/ca-bundle.crt
+            - name: SSL_CERT_FILE
+              value: /trust/ca-bundle.crt
+            - name: CURL_CA_BUNDLE
+              value: /trust/ca-bundle.crt
+          volumeMounts:
+            - name: gost-ca-trust
+              mountPath: /trust
+              readOnly: true
+      volumes:
+        - name: gost-ca-source
+          configMap:
+            name: gost-ca
+            items:
+              - key: gost-ca.crt
+                path: gost-ca.crt
+        - name: gost-ca-trust
+          emptyDir: {}

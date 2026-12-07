@@ -73,7 +73,7 @@ func cacheDecision(r *http.Request) (string, string) {
 		return "", "invalid_blob_path"
 	}
 	id := strings.TrimPrefix(r.URL.EscapedPath(), "/blobs/")
-	if !validID.MatchString(id) {
+	if !validCacheID(id) {
 		return "", "invalid_blob_id"
 	}
 	if r.Method != http.MethodGet || r.ContentLength != 0 {

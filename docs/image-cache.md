@@ -1,6 +1,6 @@
 # Kimi 图片磁盘缓存
 
-此功能缓存 `blobproxy.moonshot.cn/blobs/a.<id>` 的完整图片响应。同一个 blob ID 被视为不可变内容；`sig`、`exp`、`data` 仅在生成缓存键时忽略，回源时保留完整原始签名 URL。
+此功能缓存 `blobproxy.moonshot.cn/blobs/<id>` 的完整图片响应。ID 使用 `/blobs/` 后的完整单层路径（保留 URL 转义形式），不限制业务前缀或后缀，例如 `a.xxx`、`k3.xxx`、`a.xxx.bg_cb`、`k3.xxx.bg_cb` 都可识别，并各自使用完整 ID 作为缓存键和文件名。同一个 blob ID 被视为不可变内容；`sig`、`exp`、`data` 仅在生成缓存键时忽略，回源时保留完整原始签名 URL。
 
 引擎需要信任 GOST 专用 CA。引擎代码、图片 URL 和代理地址可以保持原样。命中后省掉 GOST 到 Kimi 的连接和下载，图片仍需从 GOST 传给引擎。
 
@@ -133,7 +133,7 @@ flowchart TD
 
 未命中请求各自回源，边转发边暂存。同一 ID 的请求可以同时下载，不互相等待；慢请求或失败请求不会拖住另一个请求。只在最终发布文件时加锁，先完成的有效缓存保留，晚完成的重复下载不会覆盖它或刷新其保留时间。失败结果和部分图片不缓存。
 
-仅缓存普通 `GET` 的完整 `200` 图片响应，包括 `application/octet-stream`。未知查询参数、Range、条件请求、Cookie、Authorization、响应 Vary、Set-Cookie、压缩编码、禁止缓存指令等走正常回源。对上游显式提供 `max-age`、`s-maxage`、`Expires` 或要求重新验证的响应，当前版本直接转发，不以本地 TTL 覆盖上游规则。多个同名 HTTP 响应头会一并检查。文件名只接受受限格式的 blob ID，不能使用路径分隔符或路径穿越。
+仅缓存普通 `GET` 的完整 `200` 图片响应，包括 `application/octet-stream`。未知查询参数、Range、条件请求、Cookie、Authorization、响应 Vary、Set-Cookie、压缩编码、禁止缓存指令等走正常回源。对上游显式提供 `max-age`、`s-maxage`、`Expires` 或要求重新验证的响应，当前版本直接转发，不以本地 TTL 覆盖上游规则。多个同名 HTTP 响应头会一并检查。ID 不做业务格式正则匹配，只保留文件名检查：非空、最多 250 字节（为元数据文件的 `.json` 后缀预留空间）、不含路径分隔符、ASCII 空白或控制字符；点号开头的名称保留给内部暂存和元数据文件。启动扫描使用相同规则，根目录中的旧版平铺缓存还需存在配套元数据，避免把 `stats.json` 等辅助文件当成图片。
 
 ## 故障时的行为
 

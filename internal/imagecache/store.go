@@ -7,13 +7,25 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
 
-var validID = regexp.MustCompile(`^a\.[A-Za-z0-9_-]{1,200}$`)
+// IDs are opaque, escaped URL path segments, not a provider-specific format.
+// Reserve dot-prefixed names for staging/metadata and leave room for the
+// metadata's ".json" suffix within Linux's 255-byte filename limit.
+func validCacheID(id string) bool {
+	if !filepath.IsLocal(id) || len(id) > 250 || strings.HasPrefix(id, ".") {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] <= ' ' || id[i] == 0x7f || id[i] == '/' || id[i] == '\\' {
+			return false
+		}
+	}
+	return true
+}
 
 var errSizeLimit = errors.New("image exceeds maxFileSize")
 
@@ -91,8 +103,16 @@ func (s *diskStore) scanDirectory(dir string, root bool) error {
 				_ = os.Remove(filepath.Join(dir, e.Name()))
 				continue
 			}
-			if !validID.MatchString(e.Name()) || e.Type()&os.ModeSymlink != 0 {
+			if !validCacheID(e.Name()) || e.Type()&os.ModeSymlink != 0 {
 				continue
+			}
+			if root {
+				// Flat legacy entries have metadata. Other root files, such as
+				// stats.json, must not become cache entries or be expired.
+				meta, err := os.Lstat(metadataPath(path))
+				if err != nil || !meta.Mode().IsRegular() {
+					continue
+				}
 			}
 			info, statErr := e.Info()
 			if statErr == nil && info.Mode().IsRegular() {
@@ -128,7 +148,7 @@ func (s *diskStore) scanDirectory(dir string, root bool) error {
 		id := strings.TrimSuffix(e.Name(), ".json")
 		entry, exists := s.index[id]
 		exists = exists && filepath.Dir(entry.path) == dir
-		if e.Type().IsRegular() && (strings.HasPrefix(e.Name(), ".download-") || (validID.MatchString(id) && !exists)) {
+		if e.Type().IsRegular() && (strings.HasPrefix(e.Name(), ".download-") || (validCacheID(id) && !exists)) {
 			_ = os.Remove(filepath.Join(dir, ".metadata", e.Name()))
 		}
 	}
