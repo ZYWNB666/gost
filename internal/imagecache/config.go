@@ -20,8 +20,9 @@ import (
 const Host = "blobproxy.moonshot.cn"
 
 const (
-	reloadInterval           = 2 * time.Second
-	defaultMaxFileSize int64 = 32 << 20
+	reloadInterval             = 2 * time.Second
+	defaultMaxFileSize   int64 = 32 << 20
+	defaultMaxMemorySize int64 = 256 << 20
 )
 
 // Config lives in a separate file so changing cache policy does not restart
@@ -33,6 +34,7 @@ type Config struct {
 	CACertFile    string `yaml:"caCertFile"`
 	CAKeyFile     string `yaml:"caKeyFile"`
 	MaxFileSize   int64  `yaml:"maxFileSize"`
+	MaxMemorySize int64  `yaml:"maxMemorySize,omitempty"`
 	StatsInterval string `yaml:"statsInterval"`
 	LogRequests   bool   `yaml:"logRequests"`
 }
@@ -64,6 +66,7 @@ type Manager struct {
 	ctx         context.Context
 	done        chan struct{}
 	closeOnce   sync.Once
+	writer      *asyncWriter
 }
 
 // New starts in pass-through mode when the configuration, cache directory or
@@ -79,18 +82,24 @@ func New(path string, infof, warnf func(string, ...any)) *Manager {
 	m := &Manager{path: path, infof: infof, warnf: warnf, stats: newCacheStats(), ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	m.state.Store(&snapshot{statsInterval: 5 * time.Second})
 	m.reload()
+	m.writer = newAsyncWriter(m)
 	m.flushStats()
 	go m.watch(ctx)
 	return m
 }
 
 func (m *Manager) Close() error {
-	m.closeOnce.Do(func() { m.cancel(); <-m.done })
+	m.closeOnce.Do(func() {
+		// Stop accepting jobs, drain completed downloads, then stop the watcher.
+		m.writer.close()
+		m.cancel()
+		<-m.done
+	})
 	return nil
 }
 
 func readConfig(path string) (Config, time.Duration, error) {
-	c := Config{Directory: "/images", TTL: "24h", MaxFileSize: defaultMaxFileSize, StatsInterval: "5s", LogRequests: true}
+	c := Config{Directory: "/images", TTL: "24h", MaxFileSize: defaultMaxFileSize, MaxMemorySize: defaultMaxMemorySize, StatsInterval: "5s", LogRequests: true}
 	f, err := os.Open(path)
 	if err != nil {
 		return c, 0, err
@@ -118,6 +127,9 @@ func readConfig(path string) (Config, time.Duration, error) {
 	}
 	if c.Directory == "" || c.MaxFileSize <= 0 {
 		return c, 0, fmt.Errorf("image cache requires a directory and positive maxFileSize")
+	}
+	if c.MaxMemorySize <= 0 {
+		return c, 0, fmt.Errorf("image cache maxMemorySize must be positive")
 	}
 	if c.StatsInterval == "" {
 		c.StatsInterval = "5s"
@@ -193,7 +205,7 @@ func (m *Manager) reload() {
 		m.bypassUntil.Store(0)
 	}
 	if cfg != old.config {
-		m.infof("image cache: policy loaded enabled=%t ttl=%s directory=%s statsInterval=%s logRequests=%t", cfg.Enabled, ttl, cfg.Directory, cfg.StatsInterval, cfg.LogRequests)
+		m.infof("image cache: policy loaded enabled=%t ttl=%s directory=%s statsInterval=%s logRequests=%t maxMemorySize=%d", cfg.Enabled, ttl, cfg.Directory, cfg.StatsInterval, cfg.LogRequests, cfg.MaxMemorySize)
 	}
 	m.report(healthErr)
 }

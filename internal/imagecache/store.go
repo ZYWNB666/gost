@@ -28,6 +28,7 @@ func validCacheID(id string) bool {
 }
 
 var errSizeLimit = errors.New("image exceeds maxFileSize")
+var errPolicyChanged = errors.New("cache policy changed before publication")
 
 const hourLayout = "2006-01-02_15"
 
@@ -53,10 +54,13 @@ type fileMetadata struct {
 }
 
 type diskStore struct {
-	dir   string
-	mu    sync.Mutex
-	index map[string]fileEntry
-	hours map[string]struct{}
+	dir string
+	// mu serializes filesystem publication and lookup. indexMu is held only
+	// for in-memory changes, so unknown IDs never wait for background disk I/O.
+	mu      sync.Mutex
+	indexMu sync.RWMutex
+	index   map[string]fileEntry
+	hours   map[string]struct{}
 }
 
 func openStore(dir string) (*diskStore, error) {
@@ -160,7 +164,9 @@ func (s *diskStore) removeLocked(id string) {
 	if !ok {
 		return
 	}
+	s.indexMu.Lock()
 	delete(s.index, id)
+	s.indexMu.Unlock()
 	removeFile(entry.path)
 }
 
@@ -198,6 +204,14 @@ func (s *diskStore) lookupLocked(id string, ttl time.Duration, maxSize int64) (*
 }
 
 func (s *diskStore) lookupReason(id string, ttl time.Duration, maxSize int64) (*http.Response, string) {
+	// Unpublished images are absent from the index. Check that before taking
+	// the filesystem lock; known entries still receive the full validation.
+	s.indexMu.RLock()
+	_, exists := s.index[id]
+	s.indexMu.RUnlock()
+	if !exists {
+		return nil, "not_found"
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.lookupLockedReason(id, ttl, maxSize)
@@ -244,12 +258,13 @@ func (s *diskStore) lookupLockedReason(id string, ttl time.Duration, maxSize int
 // capture is best effort: a disk error or size limit never stops forwarding.
 // Only a complete response is committed under its public ID filename.
 type capture struct {
-	store     *diskStore
-	file      *os.File
-	size      int64
-	max       int64
-	failed    error
-	published bool
+	store          *diskStore
+	file           *os.File
+	size           int64
+	max            int64
+	failed         error
+	published      bool
+	publishAllowed func() bool
 }
 
 func (s *diskStore) capture(max int64) *capture {
@@ -343,6 +358,9 @@ func (c *capture) commitWithClock(id string, header http.Header, ttl time.Durati
 	// Recheck while holding the publication lock. Image rename, metadata
 	// rename and index update are serialized with both readers and writers.
 	// A reader can never combine one download's image with another's headers.
+	if c.publishAllowed != nil && !c.publishAllowed() {
+		return errPolicyChanged
+	}
 	if cached, ok := c.store.lookupLocked(id, ttl, c.max); ok {
 		cached.Body.Close()
 		return nil
@@ -355,7 +373,9 @@ func (c *capture) commitWithClock(id string, header http.Header, ttl time.Durati
 		removeFile(imagePath)
 		return err
 	}
+	c.store.indexMu.Lock()
 	c.store.index[id] = fileEntry{path: imagePath, size: info.Size(), modified: info.ModTime()}
+	c.store.indexMu.Unlock()
 	c.published = true
 	return nil
 }

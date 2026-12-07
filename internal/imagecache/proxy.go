@@ -3,7 +3,6 @@ package imagecache
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -203,19 +202,20 @@ func (t *cachingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		m.requestEvent("store_skipped", id, reason, resp.StatusCode, resp.ContentLength, time.Since(started))
 		return resp, nil
 	}
-	resp.Body = &captureBody{ReadCloser: resp.Body, capture: s.store.capture(s.config.MaxFileSize), id: id,
+	resp.Body = &captureBody{ReadCloser: resp.Body, buffer: &memoryCapture{writer: m.writer, max: s.config.MaxFileSize, expected: resp.ContentLength}, id: id,
 		header: resp.Header.Clone(), expected: resp.ContentLength, manager: m, store: s.store, started: started}
 	return resp, nil
 }
 
 type captureBody struct {
 	io.ReadCloser
-	capture  *capture
+	buffer   *memoryCapture
 	id       string
 	header   http.Header
 	expected int64
 	manager  *Manager
 	store    *diskStore
+	mu       sync.Mutex // Protect capture state when Close interrupts a Read.
 	once     sync.Once
 	started  time.Time
 	received int64
@@ -223,27 +223,33 @@ type captureBody struct {
 
 func (b *captureBody) finish(complete bool) {
 	b.once.Do(func() {
-		defer b.capture.discard()
+		buffer := b.buffer
+		b.buffer = nil
+		queued := false
+		defer func() {
+			if !queued {
+				buffer.release()
+			}
+		}()
 		m := b.manager
 		if !complete || (b.expected >= 0 && b.received != b.expected) {
 			m.stats.add("incomplete_downloads", 1)
 			m.requestEvent("store_discarded", b.id, "incomplete_body", 0, b.received, time.Since(b.started))
 		}
-		if b.capture.failed != nil {
-			if errors.Is(b.capture.failed, errSizeLimit) {
+		if buffer.reason != "" {
+			if buffer.reason == "size_limit" {
 				m.stats.add("response_not_cacheable", 1)
-				m.requestEvent("store_skipped", b.id, "size_limit", 200, b.received, time.Since(b.started))
-				return
+			} else {
+				m.stats.add("cache_memory_skipped", 1)
 			}
-			m.stats.add("cache_write_errors", 1)
-			m.warnf("image cache: event=store_failed id=%s error=%v", b.id, b.capture.failed)
+			m.requestEvent("store_skipped", b.id, buffer.reason, 200, b.received, time.Since(b.started))
 			return
 		}
 		if !complete || (b.expected >= 0 && b.received != b.expected) {
 			return
 		}
 		s := b.manager.active()
-		if s == nil || s.store != b.store || b.capture.size > s.config.MaxFileSize {
+		if s == nil || s.store != b.store || buffer.size > s.config.MaxFileSize {
 			m.requestEvent("store_discarded", b.id, "policy_changed", 0, b.received, time.Since(b.started))
 			return
 		}
@@ -255,25 +261,28 @@ func (b *captureBody) finish(complete bool) {
 				h[http.CanonicalHeaderKey(k)] = append([]string(nil), v...)
 			}
 		}
-		h.Set("Content-Length", strconv.FormatInt(b.capture.size, 10))
-		if err := b.capture.commit(b.id, h, s.ttl); err != nil {
-			m.stats.add("cache_write_errors", 1)
-			m.warnf("image cache: event=store_failed id=%s error=%v", b.id, err)
-		} else if b.capture.published {
-			m.stats.add("cache_writes", 1)
-			m.requestEvent("store", b.id, "", 200, b.capture.size, time.Since(b.started))
-		} else {
-			m.stats.add("duplicate_writes_skipped", 1)
-			m.requestEvent("store_skipped", b.id, "duplicate", 200, b.capture.size, time.Since(b.started))
+		h.Set("Content-Length", strconv.FormatInt(buffer.size, 10))
+		job := &cacheWriteJob{id: b.id, store: b.store, header: h, buffer: buffer, started: b.started}
+		if reason := m.writer.enqueue(job); reason != "" {
+			if reason == "queue_full" {
+				m.stats.add("cache_queue_skipped", 1)
+			}
+			m.requestEvent("store_skipped", b.id, reason, 200, b.received, time.Since(b.started))
+			return
 		}
+		queued = true
+		m.stats.add("cache_queued", 1)
+		m.requestEvent("store_queued", b.id, "", 200, b.received, time.Since(b.started))
 	})
 }
 
 func (b *captureBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if n > 0 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n > 0 && b.buffer != nil {
 		b.received += int64(n)
-		b.capture.Write(p[:n])
+		b.buffer.write(p[:n])
 	}
 	if err != nil {
 		b.finish(err == io.EOF)
@@ -282,6 +291,8 @@ func (b *captureBody) Read(p []byte) (int, error) {
 }
 
 func (b *captureBody) Close() error {
+	b.mu.Lock()
 	b.finish(false)
+	b.mu.Unlock()
 	return b.ReadCloser.Close()
 }

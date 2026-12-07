@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -137,7 +138,7 @@ func TestHTTPAndSOCKSShareCacheAndPreserveAuthentication(t *testing.T) {
 	defer origin.Close()
 	router := &countingRouter{address: origin.Listener.Addr().String()}
 	cfgPath := filepath.Join(dir, "cache.yaml")
-	cfg := imagecache.Config{Enabled: true, Directory: filepath.Join(dir, "images"), TTL: "24h", CACertFile: filepath.Join(dir, "ca.crt"), CAKeyFile: filepath.Join(dir, "ca.key"), MaxFileSize: 1 << 20}
+	cfg := imagecache.Config{Enabled: true, Directory: filepath.Join(dir, "images"), TTL: "24h", CACertFile: filepath.Join(dir, "ca.crt"), CAKeyFile: filepath.Join(dir, "ca.key"), MaxFileSize: 1 << 20, StatsInterval: "1s"}
 	data, _ := yaml.Marshal(cfg)
 	os.WriteFile(cfgPath, data, 0600)
 	opts := []coreHandler.Option{coreHandler.RouterOption(router), coreHandler.LoggerOption(xlogger.Nop()), coreHandler.AutherOption(engineAuth{})}
@@ -198,6 +199,26 @@ func TestHTTPAndSOCKSShareCacheAndPreserveAuthentication(t *testing.T) {
 		r.Body.Close()
 		if err != nil || r.StatusCode != 200 || string(body) != "raw image bytes" {
 			t.Fatalf("response %d %q %v", r.StatusCode, body, err)
+		}
+		if i == 0 {
+			// Client completion no longer implies publication. Wait for the
+			// reported disk commit before testing expired-URL cache hits.
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				var stats struct {
+					Counters struct {
+						CacheWrites int `json:"cache_writes"`
+					} `json:"counters"`
+				}
+				data, err := os.ReadFile(filepath.Join(cfg.Directory, "stats.json"))
+				if err == nil && json.Unmarshal(data, &stats) == nil && stats.Counters.CacheWrites == 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("background cache write was not reported")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
 		}
 	}
 	if requests.Load() != 1 || router.calls.Load() != 1 {

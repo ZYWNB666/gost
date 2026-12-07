@@ -20,6 +20,9 @@ type statsCounters struct {
 	UpstreamErrors         uint64 `json:"upstream_errors"`
 	UpstreamReadErrors     uint64 `json:"upstream_read_errors"`
 	CacheWrites            uint64 `json:"cache_writes"`
+	CacheQueued            uint64 `json:"cache_queued"`
+	CacheMemorySkipped     uint64 `json:"cache_memory_skipped"`
+	CacheQueueSkipped      uint64 `json:"cache_queue_skipped"`
 	DuplicateWritesSkipped uint64 `json:"duplicate_writes_skipped"`
 	CacheWriteErrors       uint64 `json:"cache_write_errors"`
 	ResponseNotCacheable   uint64 `json:"response_not_cacheable"`
@@ -67,6 +70,12 @@ func (s *cacheStats) add(name string, delta uint64) {
 		s.counters.UpstreamReadErrors += delta
 	case "cache_writes":
 		s.counters.CacheWrites += delta
+	case "cache_queued":
+		s.counters.CacheQueued += delta
+	case "cache_memory_skipped":
+		s.counters.CacheMemorySkipped += delta
+	case "cache_queue_skipped":
+		s.counters.CacheQueueSkipped += delta
 	case "duplicate_writes_skipped":
 		s.counters.DuplicateWritesSkipped += delta
 	case "cache_write_errors":

@@ -109,7 +109,27 @@ func readResponse(t *testing.T, rt http.RoundTripper, r *http.Request) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// These tests inspect settled cache state. Async response latency tests
+	// read the body directly and deliberately do not wait for publication.
+	if cached, ok := rt.(*cachingTransport); ok {
+		waitForWrites(t, cached.manager)
+	}
 	return string(b)
+}
+
+func waitForWrites(t *testing.T, m *Manager) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		_, pending := m.writer.usage()
+		if pending == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background cache writes did not finish")
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func cachedFilePath(t *testing.T, store *diskStore, id string) string {
@@ -272,6 +292,7 @@ func TestConcurrentDownloadsPublishOneCompleteFile(t *testing.T) {
 	if calls.Load() != parallel {
 		t.Fatalf("expected independent downloads, got %d", calls.Load())
 	}
+	waitForWrites(t, m)
 	cached, hit := m.state.Load().store.lookup("a.concurrent", time.Hour, cfg.MaxFileSize)
 	if !hit {
 		t.Fatal("no complete cache file was published")
@@ -486,6 +507,21 @@ func TestTLSCacheHitWithoutUpstreamAndFailOpen(t *testing.T) {
 	}
 	if err := get(client, "a.tls", "one"); err != nil {
 		t.Fatal(err)
+	}
+	// Receiving the last byte can precede both the server's EOF read and its
+	// enqueue, so wait for publication rather than an empty writer queue.
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		s := m.state.Load().store
+		s.indexMu.RLock()
+		_, exists := s.index["a.tls"]
+		s.indexMu.RUnlock()
+		if exists {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("TLS response was not cached")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	before := dials.Load()
 	if err := get(client, "a.tls", "two"); err != nil {

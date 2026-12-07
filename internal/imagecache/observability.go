@@ -21,20 +21,24 @@ func (m *Manager) flushStats() {
 	}
 	count := 0
 	if s.store != nil {
-		s.store.mu.Lock()
+		s.store.indexMu.RLock()
 		count = len(s.store.index)
-		s.store.mu.Unlock()
+		s.store.indexMu.RUnlock()
 	}
 	reason := m.inactiveReason(s)
+	bufferedBytes, pendingWrites := m.writer.usage()
 	data := struct {
 		statsSnapshot
-		Enabled      bool   `json:"enabled"`
-		Active       bool   `json:"active"`
-		BypassReason string `json:"bypass_reason"`
-		Directory    string `json:"directory"`
-		TTL          string `json:"ttl"`
-		IndexedFiles int    `json:"indexed_files"`
-	}{m.stats.snapshot(), s.config.Enabled, reason == "", reason, s.config.Directory, s.config.TTL, count}
+		Enabled       bool   `json:"enabled"`
+		Active        bool   `json:"active"`
+		BypassReason  string `json:"bypass_reason"`
+		Directory     string `json:"directory"`
+		TTL           string `json:"ttl"`
+		IndexedFiles  int    `json:"indexed_files"`
+		MemoryLimit   int64  `json:"memory_limit_bytes"`
+		BufferedBytes int64  `json:"buffered_bytes"`
+		PendingWrites int    `json:"pending_writes"`
+	}{m.stats.snapshot(), s.config.Enabled, reason == "", reason, s.config.Directory, s.config.TTL, count, s.config.MaxMemorySize, bufferedBytes, pendingWrites}
 	path := filepath.Join(s.config.Directory, "stats.json")
 	err := writeStatsFile(path, data)
 	message := ""

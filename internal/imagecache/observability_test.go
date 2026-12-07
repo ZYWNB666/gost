@@ -214,6 +214,7 @@ func TestObservabilityCountsConcurrentDuplicatePublication(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	waitForWrites(t, m)
 	got := m.stats.snapshot().Counters
 	if got.Misses != 2 || got.Hits != 0 || got.UpstreamRequests != 2 || got.CacheWrites != 1 || got.DuplicateWritesSkipped != 1 || got.CacheWriteErrors != 0 {
 		t.Fatalf("duplicate publication counters: %+v", got)
@@ -222,9 +223,12 @@ func TestObservabilityCountsConcurrentDuplicatePublication(t *testing.T) {
 
 type statsFileSnapshot struct {
 	statsSnapshot
-	Active       bool   `json:"active"`
-	BypassReason string `json:"bypass_reason"`
-	IndexedFiles int    `json:"indexed_files"`
+	Active        bool   `json:"active"`
+	BypassReason  string `json:"bypass_reason"`
+	IndexedFiles  int    `json:"indexed_files"`
+	MemoryLimit   int64  `json:"memory_limit_bytes"`
+	BufferedBytes int64  `json:"buffered_bytes"`
+	PendingWrites int    `json:"pending_writes"`
 }
 
 func loadStatsSnapshot(t *testing.T, directory string) statsFileSnapshot {
