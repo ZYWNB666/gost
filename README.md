@@ -24,6 +24,10 @@
 - [x] [Web API](https://gost.run/tutorials/api/overview/)
 - [x] [GUI](https://github.com/go-gost/gostctl)/[WebUI](https://github.com/go-gost/gost-ui)
 
+## Kimi 图片缓存扩展
+
+此分支支持通过 HTTP/SOCKS5 代理缓存 Moonshot 图片，包含 CA 信任、配置热加载、受限内存缓冲、异步写盘和运行统计。架构图、命中/未命中流程和部署说明见 [图片缓存文档](docs/image-cache.md)。
+
 ## 概览
 
 ![Overview](https://gost.run/images/overview.png)

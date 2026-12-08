@@ -233,6 +233,11 @@ func (p *program) reloadConfig() error {
 		return err
 	}
 	config.Set(cfg)
+	// A reload may enable metrics for the first time. Set this before
+	// rebuilding listeners so their connection wrappers collect metrics.
+	if cfg.Metrics != nil && cfg.Metrics.Addr != "" {
+		xmetrics.Enable(true)
+	}
 
 	if err := loader.Load(cfg); err != nil {
 		return err

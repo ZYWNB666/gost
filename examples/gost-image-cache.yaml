@@ -17,3 +17,6 @@ services:
         imageCache.config: /etc/gost/image-cache.yaml
     listener:
       type: tcp
+metrics:
+  addr: 127.0.0.1:9000
+  path: /metrics

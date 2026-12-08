@@ -1,0 +1,14 @@
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: ScrapeConfig
+metadata:
+  name: gost-image-cache
+  namespace: monitoring
+spec:
+  jobName: gost-image-cache
+  scheme: HTTP
+  metricsPath: /metrics
+  scrapeInterval: 15s
+  scrapeTimeout: 10s
+  staticConfigs:
+    - targets:
+        - 172.31.119.3:9000

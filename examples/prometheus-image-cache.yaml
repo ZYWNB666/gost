@@ -1,0 +1,9 @@
+# Merge this job into the scrape_configs of Prometheus or vmagent.
+# Enable metrics.addr in /etc/gost/gost.yaml first.
+scrape_configs:
+  - job_name: gost-image-cache
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['172.31.119.3:9000']

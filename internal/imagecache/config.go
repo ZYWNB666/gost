@@ -67,6 +67,7 @@ type Manager struct {
 	done        chan struct{}
 	closeOnce   sync.Once
 	writer      *asyncWriter
+	metrics     *cacheMetricsCollector
 }
 
 // New starts in pass-through mode when the configuration, cache directory or
@@ -83,6 +84,7 @@ func New(path string, infof, warnf func(string, ...any)) *Manager {
 	m.state.Store(&snapshot{statsInterval: 5 * time.Second})
 	m.reload()
 	m.writer = newAsyncWriter(m)
+	m.metrics = m.registerMetrics()
 	m.flushStats()
 	go m.watch(ctx)
 	return m
@@ -94,6 +96,7 @@ func (m *Manager) Close() error {
 		m.writer.close()
 		m.cancel()
 		<-m.done
+		m.unregisterMetrics()
 	})
 	return nil
 }

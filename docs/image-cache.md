@@ -4,6 +4,30 @@
 
 引擎需要信任 GOST 专用 CA。引擎代码、图片 URL 和代理地址可以保持原样。命中后省掉 GOST 到 Kimi 的连接和下载，图片仍需从 GOST 传给引擎。
 
+## 整体架构
+
+```mermaid
+flowchart LR
+    ENGINE["Python 引擎：信任 GOST CA"] -->|"原始 HTTPS URL，经 HTTP 或 SOCKS5 代理"| PROXY["GOST 代理与目标域名 TLS 处理"]
+    PROXY --> CACHE["共享缓存管理器"]
+    CACHE --> INDEX["内存索引：完整 ID、路径、大小、修改时间"]
+    INDEX -->|"有效命中"| READ["验证文件和元数据，从磁盘流式读取"]
+    READ --> ENGINE
+    CACHE -->|"未命中或绕过：保留原始签名"| ORIGIN["blobproxy.moonshot.cn"]
+    ORIGIN --> STREAM["流式响应：逐块复制到引擎发送路径"]
+    STREAM --> ENGINE
+    STREAM -. "允许缓存时，同时复制字节" .-> BUFFER["受 maxMemorySize 限制的内存缓冲"]
+    BUFFER -->|"完整下载，非阻塞入队"| QUEUE["最多 64 个等待任务"]
+    QUEUE --> WORKERS["2 个后台写入器"]
+    WORKERS --> DISK["小时目录中的图片与元数据"]
+    DISK -->|"两个文件提交成功后登记"| INDEX
+    WORKERS --> RELEASE["完成或放弃后释放缓冲引用与额度"]
+    POLICY["/etc/gost/image-cache.yaml：每 2 秒热加载"] -.-> CACHE
+    CACHE -. "内存计数和缓冲用量" .-> STATS["后台原子更新 stats.json"]
+```
+
+HTTP 和 SOCKS5 服务引用同一策略文件时，共享一个缓存管理器。下载转发不等待后台写盘；完整下载入队也不表示已经命中，只有提交成功后的 ID 才可从索引找到。图中的内存缓冲只用于未命中后的缓存填充，命中响应从磁盘读取。
+
 ## 生成和安装证书
 
 在 GOST 主机的项目目录执行一次：
@@ -52,7 +76,7 @@ handler:
     imageCache.config: /etc/gost/image-cache.yaml
 ```
 
-创建独立的策略文件，参考 [`examples/image-cache.yaml`](../examples/image-cache.yaml)：
+参数加在 `/etc/gost/image-cache.yaml` 顶层，与 `enabled`、`ttl` 同级；不要放到 GOST 主配置的 `metadata` 中。创建独立的策略文件，参考 [`examples/image-cache.yaml`](../examples/image-cache.yaml)：
 
 ```yaml
 enabled: true
@@ -66,7 +90,7 @@ statsInterval: 5s
 logRequests: true
 ```
 
-默认关闭，`directory` 默认 `/images`。未填写 `ttl` 时默认为 `24h`，支持 `30m`、`48h` 等 Go duration 格式；不支持 `1d`，也不接受零或负值。`maxFileSize` 默认 32 MiB，超过限制仍正常下载，只是不缓存。
+代码默认关闭，`directory` 默认 `/images`。ZIP 安装包启用缓存，目录为 `/data/gost/images`，HTTP 监听 `0.0.0.0:3128`，SOCKS5 监听 `0.0.0.0:3129`，统计间隔为 `1s`；包内其余默认值与下面说明一致。未填写 `ttl` 时默认为 `24h`，支持 `30m`、`48h` 等 Go duration 格式；不支持 `1d`，也不接受零或负值。`maxFileSize` 默认 32 MiB，超过限制仍正常下载，只是不缓存。
 
 `maxMemorySize` 默认 256 MiB（268435456 字节），限制同一策略下正在下载、排队和后台写盘的图片缓冲总容量。HTTP 与 SOCKS5 引用同一策略时共享额度。它限制缓冲区分配的容量，不代表整个进程的 RSS 上限；网络缓冲、索引、运行时及待 GC 回收的内存不在这个数值内。内存不足时释放本次缓存缓冲，继续完整转发图片。此项支持热加载，降低额度不会中断已有缓冲，新分配需等占用降到新额度以内；不允许零或负值，省略字段的旧配置自动使用默认值。
 
@@ -75,6 +99,24 @@ logRequests: true
 相对文件路径以策略文件所在目录为基准。Docker/Kubernetes 应挂载策略文件的父目录，以便原子替换文件能被容器看见；Kubernetes `subPath` 文件挂载不会自动更新。
 
 多个代理服务引用同一份策略文件时，共享内存索引、缓冲额度、后台队列和文件发布锁。磁盘目录应为专用目录，由单个 GOST 进程管理。多个进程不会协调文件写入，也不会共享内存索引。
+
+## 内存缓冲、GC 与 OOM 边界
+
+`maxMemorySize` 按需分配，不会在启动时预占配置容量，也不是磁盘缓存或每小时下载量的大小。逻辑占用为：
+
+```text
+buffered_bytes = 下载中缓冲容量 + 等待写盘缓冲容量 + 正在写盘缓冲容量
+```
+
+每块最多 32 KiB，分配前按切片容量申请额度，包括最后一块尚未使用的空间。入队后缓冲所有权交给后台，请求不再修改它。写盘成功、重复下载被丢弃、写盘失败、取消下载或放弃缓存，都会清除对应缓冲引用并退还额度。额度不足或队列满时只跳过缓存，不截断正常上游响应。
+
+命中时，先查询 ID 索引，再检查 TTL、图片文件属性和元数据，最后从磁盘流式读出图片。命中不申请上述写盘缓冲额度，但仍会使用读取、TLS 和网络发送内存。内存索引长期保存文件条目，操作系统也可能使用文件页缓存。
+
+清除引用和退还额度不等于 GC 已经回收对象，也不等于 RSS 已下降。新请求可在旧对象回收前继续分配；Go 后续回收的堆空间可以复用，空闲内存归还操作系统也有延迟。因此 `buffered_bytes: 0` 表示当前没有图片缓冲额度占用，不能解释为整个进程只剩索引内存。
+
+缓冲额度不包含待 GC 对象、切片管理与分配器开销、索引、连接、TLS/网络缓冲和 goroutine 栈。64 个等待位置和 2 个写入器只限制完整下载的后台任务，缓存模块没有以此限制活跃下载连接数。将额度配置为 16 GiB，不能保证进程总内存低于 16 GiB，也不能排除主机或 cgroup 内存不足时 OOM。
+
+当前代码及打包的 Supervisor 配置没有主动设置 Go 的 `GOMEMLIMIT` 或 `GOGC`。部署时可以另行设置 `GOMEMLIMIT`，促使运行时更积极回收与归还内存；它仍是软限制，应给活跃数据及运行时开销保留余量，不能代替资源容量规划。参见 [Go GC 官方说明](https://go.dev/doc/gc-guide#Memory_limit)。
 
 ## 磁盘和过期时间
 
@@ -109,36 +151,38 @@ URL 中的 `exp` 和文件保留 TTL 是两回事。只要请求满足缓存条�
 
 ```mermaid
 flowchart TD
-    S[启动时扫描所有小时目录的文件名和属性] --> I[建立 ID 到实际路径的内存索引]
-    R[收到 HTTPS 代理连接] --> E{功能开启且目标匹配?}
-    E -- 否 --> P[普通 HTTPS 透传]
-    E -- 是 --> C{证书和缓存目录可用?}
-    C -- 否 --> P
-    C -- 是 --> T[完成客户端 TLS 握手并读取请求]
-    T --> Q{可缓存的图片 GET?}
-    Q -- 否 --> O[保留原始签名回源]
-    Q -- 是 --> K[按 ID 查询内存索引，不受 URL 到期时间影响]
-    I -. 提供索引 .-> K
-    K --> H{索引存在且未过期且文件可读?}
-    H -- 是 --> HIT[直接返回本地图片]
-    H -- 否 --> F[使用原始签名独立回源]
-    F --> STREAM[流式转发给引擎，响应不等待写盘]
-    F --> BUFFER[可缓存响应同时复制到受限内存]
-    BUFFER --> OK{完整成功且内存额度足够?}
-    OK -- 是 --> QUEUE{后台队列有空位?}
-    QUEUE -- 是 --> WRITE[后台写入独立临时文件并同步图片和元数据]
-    WRITE --> LOCK[获取文件发布锁并复核策略]
-    LOCK --> EXISTS{已有有效缓存?}
-    EXISTS -- 是 --> DISCARD[保留已有文件并丢弃本次临时文件]
-    EXISTS -- 否 --> D[提交两个文件成功后才将 ID 加入索引]
-    OK -- 否 --> N[释放缓冲并跳过缓存，转发继续]
-    QUEUE -- 否 --> N
-    WRITE -- 写盘失败 --> N
-    D --> UNLOCK[释放发布锁]
-    DISCARD --> UNLOCK
-    CFG[每 2 秒读取策略文件] -. 更新开关 .-> E
-    CFG -. 更新现有文件的 TTL 判断 .-> H
+    R["收到代理请求"] --> E{"目标匹配且缓存、CA 可用？"}
+    E -- 否 --> P["普通 TLS 透传"]
+    E -- 是 --> T["完成客户端 TLS 握手，读取 HTTP 请求"]
+    T --> Q{"请求满足缓存规则？"}
+    Q -- 否 --> O["保留原始 URL 回源，直接转发"]
+    Q -- 是 --> K["按完整 ID 查询索引，不以 URL 到期时间决定命中"]
+    K --> H{"索引存在、TTL 有效、图片和元数据可用？"}
+    H -- 是 --> HIT["从磁盘流式读取并返回引擎"]
+    H -- 否 --> F["使用完整原始签名独立回源"]
+    F --> STREAM["流式转发给引擎，响应不等待写盘"]
+    F --> V{"响应状态和头部允许缓存？"}
+    V -- 否 --> N["跳过缓存，正常转发继续"]
+    V -- 是 --> BUFFER["读取时逐块复制到受限内存"]
+    BUFFER --> OK{"正常 EOF、长度匹配且未超过大小或内存限制？"}
+    OK -- 否 --> RELEASE["释放本次缓冲引用与额度，不登记 ID"]
+    OK -- 是 --> QUEUE{"策略仍有效且后台队列有空位？"}
+    QUEUE -- 否 --> RELEASE
+    QUEUE -- 是 --> WRITE["后台使用独立临时文件写入并同步图片和元数据"]
+    WRITE --> LOCK["获取发布锁并复核策略"]
+    WRITE -- 写入失败 --> RELEASE
+    LOCK --> VALID{"当前策略仍允许提交？"}
+    VALID -- 否 --> DISCARD["丢弃临时文件"]
+    VALID -- 是 --> EXISTS{"同 ID 已有有效缓存？"}
+    EXISTS -- 是 --> DISCARD
+    EXISTS -- 否 --> D["依次重命名图片与元数据，均成功后才登记 ID"]
+    D -- 提交失败 --> DISCARD
+    D -- 成功 --> FINISH["释放发布锁，释放缓冲引用与额度"]
+    DISCARD --> FINISH
 ```
+
+图中的“完整”指 HTTP 响应正常结束，若声明 `Content-Length` 则字节数必须一致；不执行图片解码校验。上游断流仍可能使当前引擎请求失败，但残缺响应不会入队缓存。图片与元数据分别重命名，并非两个文件一起原子提交；发布锁和提交后更新索引，保证读取不会看到提交中间状态。磁盘发布失败也会释放锁与缓冲。
+
 
 未命中请求各自回源，边转发边复制到内存，不执行缓存文件写入、同步或重命名。后台固定 2 个写入器，队列最多等待 64 个完整响应；入队不等待空位，队列满则释放缓冲并跳过本次缓存。总内存额度包含下载中、排队中和写入中的缓冲，不会因为磁盘变慢而无限积压。
 
@@ -202,7 +246,7 @@ watch -n 1 cat /images/stats.json
 
 TLS 透传时无法读取图片请求，因此连接统计独立于请求统计，不参与命中率计算。功能关闭且 SOCKS5 客户端已在本地将域名解析成 IP 时，代理无法确认目标域名，此类连接也不纳入目标连接统计。
 
-所有计数从本次缓存管理器启动开始累计，进程重启后清零，热加载不清零。多个处理器引用同一策略文件时共享统计。切换缓存目录后，快照写入新目录，旧目录中的快照停止更新；判断新鲜程度应查看 `updated_at`。磁盘缓存本身仍按原有规则在重启后恢复。
+所有计数从本次缓存管理器启动开始累计，进程重启后清零，热加载不清零。启动时重新生成 `stats.json`：`started_at` 更新，`hits`、`misses`、`cache_writes` 等计数与命中率从零开始；旧快照不会作为累计计数读回。图片文件继续保留，`indexed_files` 按启动扫描结果重建。统计归零是正常行为，文件成为零字节或残缺 JSON 则不是预期行为。多个处理器引用同一策略文件时共享统计。切换缓存目录后，快照写入新目录，旧目录中的快照停止更新；判断新鲜程度应查看 `updated_at`。磁盘缓存本身仍按原有规则在重启后恢复。
 
 `logRequests` 默认 `true`，控制 INFO 级别的逐请求日志，可热加载关闭。GOST 主配置的 `log.level` 需要为 `info` 或更低，才能看到这些事件。WARN 故障日志不受此开关影响。
 
@@ -225,6 +269,81 @@ image cache: event=hit id=a.example_image_1 reason=- status=200 bytes=38062 dura
 
 `store_queued.duration_ms` 是从请求开始到完整下载入队的累计耗时；`store.duration_ms` 还包含后台排队和落盘耗时，不能当成引擎等待时间或纯磁盘写入时间。客户端接收与后台写盘互不等待，日志也不代表客户端已经确认收到全部数据。内存不足和队列满分别记录 `event=store_skipped reason=memory_limit`、`event=store_skipped reason=queue_full`。
 
+## Prometheus 指标与 Grafana 面板
+
+图片缓存指标已接入 GOST 原生 `/metrics`。在 `/etc/gost/gost.yaml` 顶层配置，与 `services`、`log` 同级：
+
+```yaml
+metrics:
+  addr: 0.0.0.0:9000
+  path: /metrics
+```
+
+首次升级此功能需要替换二进制并重启。新版本已修复主配置重载时首次开启 metrics 漏启用代理统计的问题；之后可用 `supervisorctl signal HUP gost-proxy` 重载主配置。主配置重载会重建代理服务和缓存管理器，可能中断正在传输的请求并重置缓存计数；`image-cache.yaml` 的每 2 秒策略热加载不重建服务，也不清零计数。
+
+抓取直接读取内存状态，不读取 `stats.json` 或扫描图片目录，不依赖 `statsInterval`、`logRequests`。HTTP/SOCKS5 引用同一个策略文件时只导出一份缓存统计。所有缓存指标只有一个业务标签 `cache`，值为策略文件绝对路径；`job`、`instance` 由采集端添加。图片 ID、签名 URL 和客户端地址均不加入缓存指标标签。缓存管理器退出时注销指标，重建后使用原标签重新计数。
+
+```bash
+curl --noproxy '*' -fsS http://127.0.0.1:9000/metrics | grep '^gost_image_cache_'
+```
+
+所有指标均以前缀 `gost_image_cache_` 开头。下表中的 Counter 都从当前缓存管理器启动开始累计：
+
+| 指标后缀 | 类型 | 含义 |
+| --- | --- | --- |
+| `hits_total` / `misses_total` / `lookups_total` | Counter | 命中、未命中、两者合计 |
+| `bypass_requests_total` / `bypass_connections_total` | Counter | 已解密请求绕过次数 / 目标 TLS 连接透传次数 |
+| `upstream_requests_total` | Counter | 回源次数，包含未命中和绕过 |
+| `upstream_errors_total` / `upstream_read_errors_total` | Counter | 建立回源请求失败 / 读取响应体失败；HTTP 403 等响应状态不计作网络错误 |
+| `tls_handshake_errors_total` | Counter | 本地 TLS 握手失败次数 |
+| `cache_queued_total` / `cache_writes_total` | Counter | 成功交给后台的任务数 / 新缓存提交成功次数 |
+| `duplicate_writes_skipped_total` | Counter | 已存在有效缓存而丢弃重复下载的次数 |
+| `cache_write_errors_total` | Counter | 写盘或提交失败次数 |
+| `cache_memory_skipped_total` / `cache_queue_skipped_total` | Counter | 缓冲额度不足 / 队列满而跳过缓存的次数 |
+| `response_not_cacheable_total` / `incomplete_downloads_total` | Counter | 响应不符合缓存条件 / 缓存下载未完整结束次数 |
+| `cached_response_bytes_total` | Counter | 从缓存读出供转发的字节数，不表示客户端已确认接收 |
+| `enabled` / `active` | Gauge | 配置开关 / 当前具备缓存条件，值为 0 或 1 |
+| `indexed_files` | Gauge | 内存索引条目数，过期清理前可能暂含过期条目 |
+| `memory_limit_bytes` / `buffered_bytes` | Gauge | 当前图片缓冲额度 / 下载、排队及写盘合计占用的容量；不是进程 RSS |
+| `pending_writes` | Gauge | 已入队且尚未处理完成的任务数，包含排队和正在写盘 |
+| `ttl_seconds` / `max_file_size_bytes` | Gauge | 当前保留时间 / 单文件缓存大小上限 |
+| `started_timestamp_seconds` | Gauge | 当前缓存管理器启动的 Unix 时间 |
+| `hit_ratio` | Gauge | 当前管理器累计命中率，0～1；没有查询时为 0 |
+
+GOST 通用的 `gost_service_requests_total` 按代理连接/handler 生命周期计数，不能代替图片 GET 次数。进程内存和 Go GC 仍使用原生的 `process_resident_memory_bytes`、`go_memstats_heap_alloc_bytes`、`go_memstats_heap_released_bytes`、`go_goroutines` 等指标。
+
+采集配置示例见 [`examples/prometheus-image-cache.yaml`](../examples/prometheus-image-cache.yaml)，可加入 Prometheus 或 vmagent 的 scrape 配置。面板文件 [`examples/grafana-image-cache.json`](../examples/grafana-image-cache.json) 可在 Grafana 导入后选择 Prometheus 数据源（也可指向 VictoriaMetrics），再依次选择 remote_cluster、job、instance、cache。所有面板均按 remote_cluster 筛选；集群多选或选择 All 时，每个集群分别聚合和显示。面板使用 Classic JSON 格式和 `$__rate_interval`，配置方式参考 [Grafana JSON model](https://grafana.com/docs/grafana/latest/visualizations/dashboards/build-dashboards/view-dashboard-json-model/) 与 [Prometheus 变量说明](https://grafana.com/docs/grafana/latest/datasources/prometheus/template-variables/)。
+
+面板默认集群为 beast04，应选择带 `remote_cluster` 标签的集中监控数据源。beast04 现有主 remote_write 的 write relabel 配置会加上 `remote_cluster="beast04"`，无需重复修改抓取配置；仅在 remote_write 阶段添加的标签不会出现在本地 Prometheus 原始样本中。
+
+常用 PromQL（多个实例先分别 `rate` 再求和；实际使用时加 job/instance/cache 筛选）：
+
+```promql
+# 最近 5 分钟命中率，百分比；没有查询时为 NaN，不伪装为 0% 命中
+100 * sum(rate(gost_image_cache_hits_total[5m]))
+  / sum(rate(gost_image_cache_lookups_total[5m]))
+
+# 图片缓存查询 QPS（命中 + 未命中，不含绕过）
+sum(rate(gost_image_cache_lookups_total[5m]))
+
+# 回源 QPS
+sum(rate(gost_image_cache_upstream_requests_total[5m]))
+
+# 每个缓存管理器的缓冲占用率，百分比
+100 * gost_image_cache_buffered_bytes / gost_image_cache_memory_limit_bytes
+
+# 写盘积压
+gost_image_cache_pending_writes
+
+# 每秒从缓存读取、供转发的字节数
+sum(rate(gost_image_cache_cached_response_bytes_total[5m]))
+
+# 最近 1 小时因内存不足跳过的次数
+sum(increase(gost_image_cache_cache_memory_skipped_total[1h]))
+```
+
+面板时间窗口的命中率应使用 Counter 的 `rate` 或 `increase` 计算，而不是直接展示启动以来的 `hit_ratio`。重启、主配置重载后 Counter 归零是正常行为，监控端保留已采集历史，`rate`/`increase` 能处理已观察到的计数重置；策略文件热加载不会重置 Counter。参见 [Prometheus rate](https://prometheus.io/docs/prometheus/latest/querying/functions/#rate)。
+
 ## 二进制和 Supervisor 发布
 
 Supervisor 示例见 [`examples/supervisor-gost.conf`](../examples/supervisor-gost.conf)。将可执行文件路径、主配置路径、日志目录和运行用户对应到现有部署。GOST 运行用户需要能读取 CA 和私钥、读写缓存目录。
@@ -235,10 +354,12 @@ Supervisor 示例见 [`examples/supervisor-gost.conf`](../examples/supervisor-go
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o gost-linux-amd64 ./cmd/gost
 ```
 
-按当前引擎尚未加入 CA 的状态，发布分为两步：
+首次部署、引擎尚未信任 CA 时，发布分为两步：
 
-1. 先升级 GOST 二进制、配置新的处理器类型，策略文件保持 `enabled: false`。更换二进制需要执行 `supervisorctl restart gost`；若 Supervisor 配置发生变化，则先 `supervisorctl reread`、`supervisorctl update`。确认原有代理下载正常。
+1. 先升级 GOST 二进制、配置新的处理器类型，策略文件保持 `enabled: false`。更换二进制需要执行 `supervisorctl restart gost-proxy`；若 Supervisor 配置发生变化，则先 `supervisorctl reread`、`supervisorctl update`。确认原有代理下载正常。
 2. 引擎镜像加入并信任 CA 后，先用一台测试引擎验证真实图片下载、同 ID 不同签名的缓存复用、重启后的缓存恢复，再将生产策略改为 `enabled: true`。策略约 2 秒内生效，无需重启 Supervisor/GOST。
+
+已有部署升级时，先备份并保留当前主配置、策略、CA 和缓存目录，替换二进制后重启 Supervisor 程序（ZIP 示例程序名为 `gost-proxy`，自定义部署使用实际名称）。`maxMemorySize` 是新版可选字段，省略时默认 256 MiB；升级完成后调整额度可热加载。不要用安装包的默认 TTL、大小上限和证书覆盖现场配置。
 
 运行中关闭缓存只需将 `enabled` 改为 `false`，无需重启进程。若问题来自新二进制本身，恢复发布前保留的二进制和主配置，再通过 Supervisor 重启。CA 公共证书留在引擎信任库中不影响原始 HTTPS 透传。
 
