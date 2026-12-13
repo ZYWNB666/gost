@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"net/url"
 	"strconv"
@@ -14,14 +15,47 @@ import (
 	"time"
 )
 
-func (m *Manager) serveHTTP(ctx context.Context, conn net.Conn, network, address string, dial DialFunc) {
-	transport := &http.Transport{
+// A Dialer belongs to one GOST handler, even when several handlers use the
+// same disk cache. Its pool never captures a particular tunnel's dial options.
+type Dialer struct {
+	manager  *Manager
+	upstream DialFunc
+	pool     *http.Transport
+}
+
+func (m *Manager) NewDirectDialer(upstream DialFunc) *Dialer {
+	pool := newUpstreamTransport("tcp", Host+":443", upstream)
+	// Bound idle sockets, not concurrent downloads. A burst can open new
+	// connections without waiting for other images to finish.
+	pool.MaxIdleConns = 32
+	pool.MaxIdleConnsPerHost = 32
+	return &Dialer{manager: m, upstream: upstream, pool: pool}
+}
+
+func (d *Dialer) CloseIdleConnections() {
+	if d.pool != nil {
+		d.pool.CloseIdleConnections()
+	}
+}
+
+func newUpstreamTransport(network, address string, dial DialFunc) *http.Transport {
+	return &http.Transport{
 		DialContext:         func(ctx context.Context, _, _ string) (net.Conn, error) { return dial(ctx, network, address) },
 		TLSClientConfig:     &tls.Config{ServerName: Host, MinVersion: tls.VersionTLS12},
 		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 30 * time.Second,
 		IdleConnTimeout: 60 * time.Second, DisableCompression: true,
 	}
+}
+
+func (d *Dialer) serveHTTP(ctx context.Context, conn net.Conn, network, address string) {
+	m := d.manager
+	transport := newUpstreamTransport(network, address, d.upstream)
 	defer transport.CloseIdleConnections()
+	rt := &cachingTransport{manager: m, upstream: transport}
+	// Never mix a client-selected IP address or network with a domain dial.
+	if d.pool != nil && network == "tcp" && strings.EqualFold(address, Host+":443") {
+		rt.shared = d.pool
+	}
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.Out.URL.Scheme = "https"
@@ -31,7 +65,7 @@ func (m *Manager) serveHTTP(ctx context.Context, conn net.Conn, network, address
 			r.Out.URL.RawQuery = r.In.URL.RawQuery
 			r.Out.Header.Del("Proxy-Authorization")
 		},
-		Transport: &cachingTransport{manager: m, upstream: transport},
+		Transport: rt,
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "upstream image request failed", http.StatusBadGateway)
 		},
@@ -52,12 +86,35 @@ func (m *Manager) serveHTTP(ctx context.Context, conn net.Conn, network, address
 				http.Error(w, "unexpected authority", http.StatusMisdirectedRequest)
 				return
 			}
-			proxy.ServeHTTP(w, r)
+			m.forwardResponse(w, r, proxy)
 		}),
 	}
 	l := &singleListener{conn: conn, done: make(chan struct{})}
 	defer l.Close()
 	_ = server.Serve(l)
+}
+
+type responseTimingKey struct{}
+
+// The transport and the handler share this marker only for one request.
+// ReverseProxy can still abort a downstream write after reading the final byte.
+type responseTiming struct {
+	result string
+}
+
+func (m *Manager) forwardResponse(w http.ResponseWriter, r *http.Request, proxy http.Handler) {
+	if m.metrics == nil {
+		proxy.ServeHTTP(w, r)
+		return
+	}
+	started := time.Now()
+	var timing responseTiming
+	ctx := context.WithValue(r.Context(), responseTimingKey{}, &timing)
+	proxy.ServeHTTP(w, r.WithContext(ctx))
+	// Only observe on normal return, never in a defer on http.ErrAbortHandler.
+	if timing.result != "" && ctx.Err() == nil {
+		m.metrics.responseDuration.WithLabelValues(timing.result).Observe(time.Since(started).Seconds())
+	}
 }
 
 // cacheID is deliberately specific to the provider's immutable blobs. Unknown
@@ -158,6 +215,7 @@ func responseCacheReason(resp *http.Response, max int64) string {
 type cachingTransport struct {
 	manager  *Manager
 	upstream http.RoundTripper
+	shared   http.RoundTripper
 }
 
 func (t *cachingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -169,31 +227,57 @@ func (t *cachingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		reason = inactive
 	}
 	eligible := reason == ""
+	upstream := t.upstream
+	var timing *responseTiming
 	if !eligible {
 		m.stats.add("bypass_requests", 1)
 		m.requestEvent("bypass", id, reason, 0, 0, time.Since(started))
 	} else {
+		timing, _ = r.Context().Value(responseTimingKey{}).(*responseTiming)
 		resp, missReason := s.store.lookupReason(id, s.ttl, s.config.MaxFileSize)
 		if missReason == "" {
 			m.stats.add("hits", 1)
 			m.requestEvent("hit", id, "", resp.StatusCode, resp.ContentLength, time.Since(started))
-			resp.Body = &observedBody{ReadCloser: resp.Body, manager: m, id: id, hit: true}
+			resp.Body = &observedBody{ReadCloser: resp.Body, manager: m, id: id, hit: true,
+				timing: timing, expected: resp.ContentLength}
 			return resp, nil
 		}
 		m.stats.add("misses", 1)
 		m.requestEvent("miss", id, missReason, 0, 0, time.Since(started))
+		// Only signed, unconditional blob GETs are eligible. Bypasses, including
+		// requests with credentials, stay on the tunnel's private transport.
+		if t.shared != nil && s.config.ShareUpstreamConnections {
+			upstream = t.shared
+		}
+		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			if info.Reused {
+				m.stats.add("miss_reused_connections", 1)
+			} else {
+				m.stats.add("miss_connections", 1)
+			}
+		}}
+		r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
 	}
 	// Misses download independently: a slow or failed request must not hold
 	// up another engine. The store arbitrates duplicate files at publication.
 	m.stats.add("upstream_requests", 1)
-	resp, err := t.upstream.RoundTrip(r)
+	resp, err := upstream.RoundTrip(r)
 	if err != nil {
-		m.stats.add("upstream_errors", 1)
-		m.warnf("image cache: event=upstream_error id=%s reason=%s error_type=%T duration_ms=%.3f", id, errorReason(err), err, float64(time.Since(started))/float64(time.Millisecond))
+		reason := errorReason(err)
+		if reason == "canceled" {
+			m.stats.add("upstream_canceled", 1)
+		} else {
+			m.stats.add("upstream_errors", 1)
+		}
+		m.warnf("image cache: event=upstream_error id=%s reason=%s error_type=%T duration_ms=%.3f", id, reason, err, float64(time.Since(started))/float64(time.Millisecond))
 		return nil, err
 	}
 	m.requestEvent("upstream_response", id, "", resp.StatusCode, resp.ContentLength, time.Since(started))
-	resp.Body = &observedBody{ReadCloser: resp.Body, manager: m, id: id}
+	if resp.StatusCode != http.StatusOK {
+		timing = nil
+	}
+	resp.Body = &observedBody{ReadCloser: resp.Body, manager: m, id: id,
+		timing: timing, expected: resp.ContentLength}
 	if !eligible {
 		return resp, nil
 	}

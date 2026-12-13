@@ -13,11 +13,14 @@ import (
 type statsCounters struct {
 	Hits                   uint64 `json:"hits"`
 	Misses                 uint64 `json:"misses"`
+	MissConnections        uint64 `json:"miss_connections"`
+	MissReusedConnections  uint64 `json:"miss_reused_connections"`
 	BypassRequests         uint64 `json:"bypass_requests"`
 	BypassConnections      uint64 `json:"bypass_connections"`
 	TLSHandshakeErrors     uint64 `json:"tls_handshake_errors"`
 	UpstreamRequests       uint64 `json:"upstream_requests"`
 	UpstreamErrors         uint64 `json:"upstream_errors"`
+	UpstreamCanceled       uint64 `json:"upstream_canceled"`
 	UpstreamReadErrors     uint64 `json:"upstream_read_errors"`
 	CacheWrites            uint64 `json:"cache_writes"`
 	CacheQueued            uint64 `json:"cache_queued"`
@@ -28,6 +31,7 @@ type statsCounters struct {
 	ResponseNotCacheable   uint64 `json:"response_not_cacheable"`
 	IncompleteDownloads    uint64 `json:"incomplete_downloads"`
 	CachedResponseBytes    uint64 `json:"cached_response_bytes"`
+	UpstreamResponseBytes  uint64 `json:"upstream_response_bytes"`
 }
 
 type statsSnapshot struct {
@@ -56,6 +60,11 @@ func (s *cacheStats) add(name string, delta uint64) {
 		s.counters.Hits += delta
 	case "misses":
 		s.counters.Misses += delta
+	case "miss_connections":
+		s.counters.MissConnections += delta
+	case "miss_reused_connections":
+		s.counters.MissConnections += delta
+		s.counters.MissReusedConnections += delta
 	case "bypass_requests":
 		s.counters.BypassRequests += delta
 	case "bypass_connections":
@@ -66,6 +75,9 @@ func (s *cacheStats) add(name string, delta uint64) {
 		s.counters.UpstreamRequests += delta
 	case "upstream_errors":
 		s.counters.UpstreamErrors += delta
+	case "upstream_canceled":
+		s.counters.UpstreamErrors += delta
+		s.counters.UpstreamCanceled += delta
 	case "upstream_read_errors":
 		s.counters.UpstreamReadErrors += delta
 	case "cache_writes":
@@ -86,6 +98,8 @@ func (s *cacheStats) add(name string, delta uint64) {
 		s.counters.IncompleteDownloads += delta
 	case "cached_response_bytes":
 		s.counters.CachedResponseBytes += delta
+	case "upstream_response_bytes":
+		s.counters.UpstreamResponseBytes += delta
 	}
 }
 

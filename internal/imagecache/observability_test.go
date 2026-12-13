@@ -96,7 +96,8 @@ func TestObservabilityHitMissBytesAndBypasses(t *testing.T) {
 	if c.Hits != 3 || c.Misses != 1 || c.BypassRequests != 1 || got.CacheLookups != 4 || got.HitRate != 3.0/4.0 {
 		t.Fatalf("incorrect request classification: %+v", got)
 	}
-	if c.CacheWrites != 1 || c.UpstreamRequests != 2 || c.CachedResponseBytes != uint64(2+2*len(body)) || c.IncompleteDownloads != 0 {
+	if c.CacheWrites != 1 || c.UpstreamRequests != 2 || c.CachedResponseBytes != uint64(2+2*len(body)) ||
+		c.UpstreamResponseBytes != uint64(2*len(body)) || c.IncompleteDownloads != 0 {
 		t.Fatalf("incorrect storage/byte counters: %+v", c)
 	}
 	info, warn := logs.read()
@@ -173,7 +174,8 @@ func TestObservabilityCountsAllUpstreamBodyReadErrors(t *testing.T) {
 			resp.Body.Read(make([]byte, 1)) // Repeated errors must count only once.
 			resp.Body.Close()
 			got := m.stats.snapshot().Counters
-			if got.UpstreamReadErrors != 1 || got.UpstreamErrors != 0 || got.CacheWrites != 0 || got.CacheWriteErrors != 0 {
+			if got.UpstreamReadErrors != 1 || got.UpstreamErrors != 0 || got.UpstreamResponseBytes != uint64(len("partial")) ||
+				got.CacheWrites != 0 || got.CacheWriteErrors != 0 {
 				t.Fatalf("body error counters: %+v", got)
 			}
 			if (kind == "cacheable" && got.IncompleteDownloads != 1) || (kind != "cacheable" && got.IncompleteDownloads != 0) {
@@ -323,7 +325,7 @@ func TestObservabilityConfigDefaultsAndInvalidIntervals(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg, _, err := readConfig(path)
-	if err != nil || cfg.StatsInterval != "5s" || !cfg.LogRequests {
+	if err != nil || cfg.StatsInterval != "5s" || !cfg.LogRequests || !cfg.ShareUpstreamConnections {
 		t.Fatalf("observability defaults: %+v %v", cfg, err)
 	}
 	for _, interval := range []string{"0s", "500ms", "-1s", "invalid"} {

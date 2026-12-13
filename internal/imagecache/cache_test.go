@@ -542,6 +542,41 @@ func TestTLSCacheHitWithoutUpstreamAndFailOpen(t *testing.T) {
 	if dials.Load() != before {
 		t.Fatal("IP target cache hit contacted upstream")
 	}
+	t.Run("shared connections honor target and hot reload", func(t *testing.T) {
+		policy := cfg
+		setSharing := func(enabled bool) {
+			policy.ShareUpstreamConnections = enabled
+			writeConfig(t, m.path, policy)
+			m.reload()
+		}
+		setSharing(true)
+		defer setSharing(false)
+		direct := m.NewDirectDialer(dial)
+		defer direct.CloseIdleConnections()
+		pooled := newClient(true)
+		pooled.Transport.(*http.Transport).DialContext = direct.Dial
+		ip := newClient(true)
+		ip.Transport.(*http.Transport).DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return direct.Dial(ctx, "tcp", "127.0.0.1:443")
+		}
+		start := m.stats.snapshot().Counters
+		first := dials.Load()
+		for i, c := range []*http.Client{pooled, pooled, ip, pooled, pooled} {
+			if i == 3 {
+				setSharing(false)
+			}
+			if err := get(c, fmt.Sprintf("a.new-%d", i), "signature"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if delta := dials.Load() - first; delta != 4 {
+			t.Fatalf("expected only the second miss to reuse a connection, got %d dials", delta)
+		}
+		end := m.stats.snapshot().Counters
+		if end.MissConnections-start.MissConnections != 5 || end.MissReusedConnections-start.MissReusedConnections != 1 {
+			t.Fatalf("unexpected connection counts: before=%+v after=%+v", start, end)
+		}
+	})
 	// A live TLS session stays usable after disabling the feature: it forwards
 	// HTTP without caching, while newly accepted sessions use raw TLS tunnels.
 	keepalive := newClient(true)

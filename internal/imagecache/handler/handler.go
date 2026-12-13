@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/go-gost/core/chain"
@@ -35,6 +36,7 @@ type wrapped struct {
 	factory func(...handler.Option) handler.Handler
 	opts    []handler.Option
 	base    handler.Handler
+	direct  *imagecache.Dialer
 	release func()
 	once    sync.Once
 }
@@ -62,7 +64,14 @@ func (h *wrapped) Init(md metadata.Metadata) error {
 		return err
 	}
 	h.release = release
-	opts := append(append([]handler.Option(nil), h.opts...), handler.RouterOption(&cacheRouter{Router: options.Router, manager: m}))
+	router := &cacheRouter{Router: options.Router, manager: m}
+	if canShareConnections(options) {
+		h.direct = m.NewDirectDialer(func(ctx context.Context, network, address string) (net.Conn, error) {
+			return options.Router.Dial(ctx, network, address)
+		})
+		router.direct = h.direct
+	}
+	opts := append(append([]handler.Option(nil), h.opts...), handler.RouterOption(router))
 	h.base = h.factory(opts...)
 	if err := h.base.Init(tunnelMetadata{md}); err != nil {
 		h.Close()
@@ -81,6 +90,9 @@ func (h *wrapped) Close() error {
 		if c, ok := h.base.(io.Closer); ok {
 			err = c.Close()
 		}
+		if h.direct != nil {
+			h.direct.CloseIdleConnections()
+		}
 		if h.release != nil {
 			h.release()
 		}
@@ -91,9 +103,21 @@ func (h *wrapped) Close() error {
 type cacheRouter struct {
 	chain.Router
 	manager *imagecache.Manager
+	direct  *imagecache.Dialer
+}
+
+// The route of a chained, client-bound or dynamically resolved connection
+// may depend on the particular caller. Keep those transports tunnel-local.
+func canShareConnections(options handler.Options) bool {
+	r := options.Router.Options()
+	return r != nil && options.Auther == nil && options.Auth == nil &&
+		r.Chain == nil && r.Resolver == nil && r.HostMapper == nil && !strings.Contains(r.IfceName, "auto")
 }
 
 func (r *cacheRouter) Dial(ctx context.Context, network, address string, opts ...chain.DialOption) (net.Conn, error) {
+	if r.direct != nil && len(opts) == 0 {
+		return r.direct.Dial(ctx, network, address)
+	}
 	return r.manager.Dial(ctx, network, address, func(ctx context.Context, network, address string) (net.Conn, error) {
 		return r.Router.Dial(ctx, network, address, opts...)
 	})

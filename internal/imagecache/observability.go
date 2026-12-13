@@ -98,25 +98,38 @@ func errorReason(err error) string {
 
 type observedBody struct {
 	io.ReadCloser
-	manager *Manager
-	id      string
-	hit     bool
-	once    sync.Once
+	manager  *Manager
+	id       string
+	hit      bool
+	once     sync.Once
+	timing   *responseTiming
+	expected int64
+	received int64
 }
 
 func (b *observedBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if b.hit {
-		if n > 0 {
+	if n > 0 {
+		b.received += int64(n)
+		if b.hit {
 			b.manager.stats.add("cached_response_bytes", uint64(n))
+		} else {
+			b.manager.stats.add("upstream_response_bytes", uint64(n))
 		}
-		if err != nil && err != io.EOF {
-			b.once.Do(func() {
-				b.manager.warnf("image cache: event=cache_read_error id=%s reason=%s error_type=%T", b.id, errorReason(err), err)
-			})
+	}
+	if b.timing != nil && err == io.EOF && (b.expected < 0 || b.received == b.expected) {
+		if b.hit {
+			b.timing.result = "hit"
+		} else {
+			b.timing.result = "miss"
 		}
-	} else if err != nil && err != io.EOF {
+	}
+	if err != nil && err != io.EOF {
 		b.once.Do(func() {
+			if b.hit {
+				b.manager.warnf("image cache: event=cache_read_error id=%s reason=%s error_type=%T", b.id, errorReason(err), err)
+				return
+			}
 			b.manager.stats.add("upstream_read_errors", 1)
 			b.manager.warnf("image cache: event=upstream_read_error id=%s reason=%s error_type=%T", b.id, errorReason(err), err)
 		})

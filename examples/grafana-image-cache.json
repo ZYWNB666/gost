@@ -4,7 +4,7 @@
   "title": "GOST 图片缓存",
   "description": "按 remote_cluster 区分集群，数据源使用带该标签的集中监控存储。图片缓存业务指标及 Go 进程内存。计数按缓存管理器生命周期累计，rate 自动处理已观察到的重置。",
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "timezone": "browser",
   "editable": true,
   "refresh": "15s",
@@ -569,7 +569,7 @@
       "gridPos": {
         "x": 0,
         "y": 10,
-        "w": 12,
+        "w": 8,
         "h": 8
       },
       "fieldConfig": {
@@ -630,6 +630,57 @@
       ]
     },
     {
+      "id": 21,
+      "title": "未命中回源连接复用率",
+      "description": "未命中时，Go HTTP 传输层拿到的连接中，曾服务过其他请求的比例。包括当前隧道内部复用和同一代理服务跨隧道复用。一次请求重试可能获取多次连接。窗口内未获取连接时留空。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 10,
+        "w": 8,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "max": 100
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * sum by (remote_cluster) (rate(gost_image_cache_miss_reused_connections_total{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\"}[$__rate_interval])) / sum by (remote_cluster) (rate(gost_image_cache_miss_connections_total{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\"}[$__rate_interval]))",
+          "legendFormat": "{{remote_cluster}} · 连接复用率",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
       "id": 10,
       "title": "缓冲占用率（各策略）",
       "description": "热加载调低额度后，已有缓冲排空前占用率可能暂时超过 100%。",
@@ -639,9 +690,9 @@
         "uid": "${DS_PROMETHEUS}"
       },
       "gridPos": {
-        "x": 12,
+        "x": 16,
         "y": 10,
-        "w": 12,
+        "w": 8,
         "h": 8
       },
       "fieldConfig": {
@@ -680,6 +731,194 @@
       ]
     },
     {
+      "id": 19,
+      "title": "命中响应耗时",
+      "description": "按集群汇总直方图估算 P50、P75、P90、P95、P99。计时从 GOST 处理请求到完整响应体交给下游写入，包含缓存查询、缓存读取和转发，不含引擎建连或后台落盘。仅统计完整转发的 HTTP 200，排除请求绕过、失败、取消和断流。窗口内无样本时留空。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 18,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "1000 * histogram_quantile(0.50, sum by (remote_cluster, le) (rate(gost_image_cache_response_duration_seconds_bucket{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\",result=\"hit\"}[$__rate_interval])))",
+          "legendFormat": "{{remote_cluster}} · P50",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false
+        },
+        {
+          "refId": "B",
+          "expr": "1000 * histogram_quantile(0.75, sum by (remote_cluster, le) (rate(gost_image_cache_response_duration_seconds_bucket{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\",result=\"hit\"}[$__rate_interval])))",
+          "legendFormat": "{{remote_cluster}} · P75",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false
+        },
+        {
+          "refId": "C",
+          "expr": "1000 * histogram_quantile(0.90, sum by (remote_cluster, le) (rate(gost_image_cache_response_duration_seconds_bucket{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\",result=\"hit\"}[$__rate_interval])))",
+          "legendFormat": "{{remote_cluster}} · P90",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false
+        },
+        {
+          "refId": "D",
+          "expr": "1000 * histogram_quantile(0.95, sum by (remote_cluster, le) (rate(gost_image_cache_response_duration_seconds_bucket{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\",result=\"hit\"}[$__rate_interval])))",
+          "legendFormat": "{{remote_cluster}} · P95",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false
+        },
+        {
+          "refId": "E",
+          "expr": "1000 * histogram_quantile(0.99, sum by (remote_cluster, le) (rate(gost_image_cache_response_duration_seconds_bucket{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\",result=\"hit\"}[$__rate_interval])))",
+          "legendFormat": "{{remote_cluster}} · P99",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "title": "未命中响应耗时",
+      "description": "按集群汇总直方图估算 P50、P75、P90、P95、P99。计时从 GOST 处理请求到完整响应体交给下游写入，包含缓存查询、回源等待及下载和转发，不含引擎建连或后台落盘。仅统计完整转发的 HTTP 200，排除请求绕过、失败、取消和断流。窗口内无样本时留空。",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 18,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "1000 * histogram_quantile(0.50, sum by (remote_cluster, le) (rate(gost_image_cache_response_duration_seconds_bucket{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\",result=\"miss\"}[$__rate_interval])))",
+          "legendFormat": "{{remote_cluster}} · P50",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false
+        },
+        {
+          "refId": "B",
+          "expr": "1000 * histogram_quantile(0.75, sum by (remote_cluster, le) (rate(gost_image_cache_response_duration_seconds_bucket{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\",result=\"miss\"}[$__rate_interval])))",
+          "legendFormat": "{{remote_cluster}} · P75",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false
+        },
+        {
+          "refId": "C",
+          "expr": "1000 * histogram_quantile(0.90, sum by (remote_cluster, le) (rate(gost_image_cache_response_duration_seconds_bucket{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\",result=\"miss\"}[$__rate_interval])))",
+          "legendFormat": "{{remote_cluster}} · P90",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false
+        },
+        {
+          "refId": "D",
+          "expr": "1000 * histogram_quantile(0.95, sum by (remote_cluster, le) (rate(gost_image_cache_response_duration_seconds_bucket{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\",result=\"miss\"}[$__rate_interval])))",
+          "legendFormat": "{{remote_cluster}} · P95",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false
+        },
+        {
+          "refId": "E",
+          "expr": "1000 * histogram_quantile(0.99, sum by (remote_cluster, le) (rate(gost_image_cache_response_duration_seconds_bucket{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\",result=\"miss\"}[$__rate_interval])))",
+          "legendFormat": "{{remote_cluster}} · P99",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false
+        }
+      ]
+    },
+    {
       "id": 11,
       "title": "写盘任务：入队 / 提交 / 重复丢弃",
       "description": "",
@@ -690,7 +929,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 18,
+        "y": 26,
         "w": 12,
         "h": 8
       },
@@ -762,7 +1001,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 18,
+        "y": 26,
         "w": 12,
         "h": 8
       },
@@ -825,8 +1064,8 @@
     },
     {
       "id": 13,
-      "title": "回源网络错误 / 断流 / TLS 错误",
-      "description": "错误类型可能重叠。HTTP 403 等状态不属于 upstream_errors。",
+      "title": "回源失败 / 取消 / 断流 / TLS 错误",
+      "description": "获取响应失败统计收到回源响应头前的错误，包含请求上下文取消。取消是其中的子集，HTTP 403 等状态码不计入。响应读取失败和下载不完整也可能来自同一次请求，不能将各线相加。",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -834,7 +1073,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 26,
+        "y": 34,
         "w": 12,
         "h": 8
       },
@@ -847,7 +1086,26 @@
             "mode": "palette-classic"
           }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "E"
+            },
+            "properties": [
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    5,
+                    5
+                  ]
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "legend": {
@@ -863,7 +1121,7 @@
         {
           "refId": "A",
           "expr": "sum by (remote_cluster) (rate(gost_image_cache_upstream_errors_total{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\"}[$__rate_interval]))",
-          "legendFormat": "{{remote_cluster}} · 获取响应失败",
+          "legendFormat": "{{remote_cluster}} · 获取响应失败（含取消）",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -903,13 +1161,24 @@
           },
           "range": true,
           "instant": false
+        },
+        {
+          "refId": "E",
+          "expr": "sum by (remote_cluster) (rate(gost_image_cache_upstream_canceled_total{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\"}[$__rate_interval]))",
+          "legendFormat": "{{remote_cluster}} · 其中请求取消",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false
         }
       ]
     },
     {
       "id": 14,
-      "title": "从缓存读出供转发的吞吐",
-      "description": "不是客户端已确认收到的流量。",
+      "title": "缓存与回源响应体吞吐",
+      "description": "GOST 每秒从本地缓存或上游 HTTP 响应体实际读出的字节数。回源包含未命中、已解密的绕过请求、非 200 响应和中断前读取的数据。不含响应头和 TLS 透传流量，无法据此确认引擎已收齐数据。",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -917,7 +1186,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 26,
+        "y": 34,
         "w": 12,
         "h": 8
       },
@@ -946,7 +1215,18 @@
         {
           "refId": "A",
           "expr": "sum by (remote_cluster) (rate(gost_image_cache_cached_response_bytes_total{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\"}[$__rate_interval]))",
-          "legendFormat": "{{remote_cluster}} · 从缓存读出供转发的吞吐",
+          "legendFormat": "{{remote_cluster}} · 缓存读取",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "range": true,
+          "instant": false
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (remote_cluster) (rate(gost_image_cache_upstream_response_bytes_total{remote_cluster=~\"$remote_cluster\",job=~\"$job\",instance=~\"$instance\",cache=~\"$cache\"}[$__rate_interval]))",
+          "legendFormat": "{{remote_cluster}} · 回源读取",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -967,7 +1247,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 34,
+        "y": 42,
         "w": 12,
         "h": 8
       },
@@ -1039,7 +1319,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 34,
+        "y": 42,
         "w": 12,
         "h": 8
       },
@@ -1089,7 +1369,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 42,
+        "y": 50,
         "w": 12,
         "h": 8
       },
@@ -1140,7 +1420,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 42,
+        "y": 50,
         "w": 12,
         "h": 8
       },

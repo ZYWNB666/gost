@@ -1,17 +1,20 @@
 package imagecache
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	xmetrics "github.com/go-gost/x/metrics"
@@ -22,6 +25,7 @@ import (
 type cacheMetricSample struct {
 	typ   dto.MetricType
 	value float64
+	sum   float64
 }
 
 func gatherCacheMetrics(t *testing.T, path string) map[string]cacheMetricSample {
@@ -40,14 +44,27 @@ func gatherCacheMetrics(t *testing.T, path string) map[string]cacheMetricSample 
 			continue
 		}
 		for _, sample := range family.Metric {
-			if len(sample.Label) != 1 || sample.Label[0].GetName() != "cache" {
+			name := family.GetName()
+			if family.GetType() == dto.MetricType_HISTOGRAM {
+				if name != "gost_image_cache_response_duration_seconds" || len(sample.Label) != 2 || sample.Label[1].GetName() != "result" {
+					t.Fatalf("unexpected histogram: %s %v", name, sample.Label)
+				}
+				result := sample.Label[1].GetValue()
+				if result != "hit" && result != "miss" {
+					t.Fatalf("unexpected histogram result %q", result)
+				}
+				name += "_" + result
+			} else if len(sample.Label) != 1 {
+				t.Fatalf("unexpected labels: %s %v", name, sample.Label)
+			}
+			if sample.Label[0].GetName() != "cache" {
 				t.Fatalf("unexpected cache metric labels: %s %v", family.GetName(), sample.Label)
 			}
 			if sample.Label[0].GetValue() != absolute {
 				continue
 			}
-			if _, exists := out[family.GetName()]; exists {
-				t.Fatalf("duplicate series for shared cache: %s", family.GetName())
+			if _, exists := out[name]; exists {
+				t.Fatalf("duplicate series for shared cache: %s", name)
 			}
 			value := cacheMetricSample{typ: family.GetType()}
 			switch value.typ {
@@ -55,10 +72,13 @@ func gatherCacheMetrics(t *testing.T, path string) map[string]cacheMetricSample 
 				value.value = sample.GetCounter().GetValue()
 			case dto.MetricType_GAUGE:
 				value.value = sample.GetGauge().GetValue()
+			case dto.MetricType_HISTOGRAM:
+				value.value = float64(sample.GetHistogram().GetSampleCount())
+				value.sum = sample.GetHistogram().GetSampleSum()
 			default:
 				t.Fatalf("unexpected metric type: %s %v", family.GetName(), value.typ)
 			}
-			out[family.GetName()] = value
+			out[name] = value
 		}
 	}
 	return out
@@ -108,7 +128,7 @@ func TestCacheMetricsExposeLiveCountersWithoutStatsFile(t *testing.T) {
 		"hits_total": 1, "misses_total": 3, "lookups_total": 4,
 		"bypass_requests_total": 1, "upstream_requests_total": 4, "upstream_errors_total": 1,
 		"cache_queued_total": 1, "cache_writes_total": 1, "response_not_cacheable_total": 1,
-		"cached_response_bytes_total": float64(len(body)),
+		"cached_response_bytes_total": float64(len(body)), "upstream_response_bytes_total": 3 * float64(len(body)),
 	} {
 		requireCacheMetric(t, got, suffix, dto.MetricType_COUNTER, value)
 	}
@@ -141,6 +161,9 @@ func TestCacheMetricsExposeLiveCountersWithoutStatsFile(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(text, "# TYPE gost_image_cache_hits_total counter") || !strings.Contains(text, "go_goroutines") {
 		t.Fatalf("bad metrics HTTP response: status=%d body=%s", w.Code, text)
 	}
+	if !strings.Contains(text, "gost_image_cache_response_duration_seconds_bucket{") {
+		t.Fatal("response time histogram missing before first observation")
+	}
 	for _, private := range []string{id, secret, "?sig=", "data=opaque"} {
 		if strings.Contains(text, private) {
 			t.Fatalf("request information leaked into metrics: %s", private)
@@ -148,12 +171,88 @@ func TestCacheMetricsExposeLiveCountersWithoutStatsFile(t *testing.T) {
 	}
 }
 
+type testImageWriter struct {
+	*httptest.ResponseRecorder
+	err error
+}
+
+func (w testImageWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	time.Sleep(5 * time.Millisecond)
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestResponseDurationOnlyIncludesSuccessfulForwarding(t *testing.T) {
+	m, _, _ := newObservedManager(t)
+	const body = "full image"
+	rt := &cachingTransport{manager: m, upstream: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp := imageResponse(body)
+		switch r.URL.Path {
+		case "/blobs/a.canceled":
+			return nil, fmt.Errorf("round trip: %w", context.Canceled)
+		case "/blobs/a.timeout":
+			return nil, context.DeadlineExceeded
+		case "/blobs/a.forbidden":
+			resp.StatusCode = http.StatusForbidden
+		case "/blobs/a.short":
+			resp.ContentLength++
+		case "/blobs/a.chunked":
+			resp.ContentLength = -1
+			resp.Header.Set("Cache-Control", "no-store")
+		case "/blobs/a.disconnect":
+			// Force the last bytes and EOF to arrive in one Read, before Write fails.
+			resp.Body = io.NopCloser(iotest.DataErrReader(strings.NewReader(body)))
+		}
+		return resp, nil
+	})}
+	proxy := &httputil.ReverseProxy{Transport: rt, Rewrite: func(*httputil.ProxyRequest) {},
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) { w.WriteHeader(http.StatusBadGateway) }}
+	for _, id := range []string{"a.canceled", "a.timeout", "a.forbidden", "a.short", "a.range"} {
+		r := blobRequest(id, "valid")
+		if id == "a.range" {
+			r.Header.Set("Range", "bytes=0-1")
+		}
+		m.forwardResponse(httptest.NewRecorder(), r, proxy)
+	}
+	func() {
+		defer func() {
+			if p := recover(); p != http.ErrAbortHandler {
+				t.Fatalf("expected downstream write abort, got %v", p)
+			}
+		}()
+		r := blobRequest("a.disconnect", "valid")
+		ctx := context.WithValue(r.Context(), http.ServerContextKey, &http.Server{})
+		m.forwardResponse(testImageWriter{httptest.NewRecorder(), io.ErrClosedPipe}, r.WithContext(ctx), proxy)
+	}()
+	got := gatherCacheMetrics(t, m.path)
+	requireCacheMetric(t, got, "response_duration_seconds_hit", dto.MetricType_HISTOGRAM, 0)
+	requireCacheMetric(t, got, "response_duration_seconds_miss", dto.MetricType_HISTOGRAM, 0)
+	requireCacheMetric(t, got, "upstream_errors_total", dto.MetricType_COUNTER, 2)
+	requireCacheMetric(t, got, "upstream_canceled_total", dto.MetricType_COUNTER, 1)
+	requireCacheMetric(t, got, "upstream_response_bytes_total", dto.MetricType_COUNTER, 4*float64(len(body)))
+
+	// A complete cache miss counts even when storage is disallowed.
+	m.forwardResponse(testImageWriter{httptest.NewRecorder(), nil}, blobRequest("a.chunked", "valid"), proxy)
+	got = gatherCacheMetrics(t, m.path)
+	requireCacheMetric(t, got, "response_duration_seconds_miss", dto.MetricType_HISTOGRAM, 1)
+	if got["gost_image_cache_response_duration_seconds_miss"].sum < 0.005 {
+		t.Fatal("latency did not include the downstream write")
+	}
+}
+
 func TestCacheMetricsHotReloadAndRegistrationLifecycle(t *testing.T) {
 	m, cfg, _ := newObservedManager(t)
 	rt := &cachingTransport{manager: m, upstream: roundTripFunc(func(*http.Request) (*http.Response, error) { return imageResponse("image"), nil })}
-	readResponse(t, rt, blobRequest("a.reload-metrics", "valid"))
-	readResponse(t, rt, blobRequest("a.reload-metrics", "valid"))
+	proxy := &httputil.ReverseProxy{Transport: rt, Rewrite: func(*httputil.ProxyRequest) {}}
+	for range 2 {
+		m.forwardResponse(httptest.NewRecorder(), blobRequest("a.reload-metrics", "valid"), proxy)
+		waitForWrites(t, m)
+	}
 	before := gatherCacheMetrics(t, m.path)
+	requireCacheMetric(t, before, "response_duration_seconds_hit", dto.MetricType_HISTOGRAM, 1)
+	requireCacheMetric(t, before, "response_duration_seconds_miss", dto.MetricType_HISTOGRAM, 1)
 	cfg.Enabled = false
 	cfg.TTL = "2h"
 	cfg.MaxMemorySize = 4 << 20
@@ -165,7 +264,7 @@ func TestCacheMetricsHotReloadAndRegistrationLifecycle(t *testing.T) {
 		requireCacheMetric(t, after, suffix, dto.MetricType_GAUGE, value)
 	}
 	for name, sample := range before {
-		if sample.typ == dto.MetricType_COUNTER && after[name] != sample {
+		if (sample.typ == dto.MetricType_COUNTER || sample.typ == dto.MetricType_HISTOGRAM) && after[name] != sample {
 			t.Fatalf("hot reload reset counter %s: before=%+v after=%+v", name, sample, after[name])
 		}
 	}
@@ -181,6 +280,8 @@ func TestCacheMetricsHotReloadAndRegistrationLifecycle(t *testing.T) {
 	got := gatherCacheMetrics(t, m.path)
 	requireCacheMetric(t, got, "hits_total", dto.MetricType_COUNTER, 0)
 	requireCacheMetric(t, got, "misses_total", dto.MetricType_COUNTER, 0)
+	requireCacheMetric(t, got, "response_duration_seconds_hit", dto.MetricType_HISTOGRAM, 0)
+	requireCacheMetric(t, got, "response_duration_seconds_miss", dto.MetricType_HISTOGRAM, 0)
 	requireCacheMetric(t, got, "indexed_files", dto.MetricType_GAUGE, 1)
 }
 
@@ -196,18 +297,23 @@ func TestCacheMetricsScrapeDoesNotWaitForDiskPublication(t *testing.T) {
 			store.mu.Unlock()
 		}
 	}()
-	readWhileWriterBlocked(t, rt, "a.pending-metrics", "valid")
 	done := make(chan error, 1)
-	go func() { _, err := xmetrics.Registry().Gather(); done <- err }()
+	go func() {
+		proxy := &httputil.ReverseProxy{Transport: rt, Rewrite: func(*httputil.ProxyRequest) {}}
+		m.forwardResponse(httptest.NewRecorder(), blobRequest("a.pending-metrics", "valid"), proxy)
+		_, err := xmetrics.Registry().Gather()
+		done <- err
+	}()
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatal(err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("scrape waited for disk publication")
+		t.Fatal("response or scrape waited for disk publication")
 	}
 	got := gatherCacheMetrics(t, m.path)
+	requireCacheMetric(t, got, "response_duration_seconds_miss", dto.MetricType_HISTOGRAM, 1)
 	requireCacheMetric(t, got, "pending_writes", dto.MetricType_GAUGE, 1)
 	requireCacheMetric(t, got, "buffered_bytes", dto.MetricType_GAUGE, float64(len(body)))
 	requireCacheMetric(t, got, "indexed_files", dto.MetricType_GAUGE, 0)

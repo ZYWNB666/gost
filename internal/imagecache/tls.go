@@ -68,6 +68,11 @@ type DialFunc func(context.Context, string, string) (net.Conn, error)
 // Dial returns a local tunnel only when the feature and CA are healthy. IP
 // targets are inspected as well, allowing SOCKS clients that resolve locally.
 func (m *Manager) Dial(ctx context.Context, network, address string, upstream DialFunc) (net.Conn, error) {
+	return (&Dialer{manager: m, upstream: upstream}).Dial(ctx, network, address)
+}
+
+func (d *Dialer) Dial(ctx context.Context, network, address string) (net.Conn, error) {
+	m, upstream := d.manager, d.upstream
 	host, port, err := net.SplitHostPort(address)
 	if err != nil || !strings.HasPrefix(network, "tcp") || port != "443" || (strings.ToLower(host) != Host && net.ParseIP(host) == nil) {
 		return upstream(ctx, network, address)
@@ -85,7 +90,7 @@ func (m *Manager) Dial(ctx context.Context, network, address string, upstream Di
 		stopManager := context.AfterFunc(m.ctx, func() { server.Close() })
 		defer stop()
 		defer stopManager()
-		m.serveTunnel(ctx, server, network, address, upstream)
+		d.serveTunnel(ctx, server, network, address)
 	}()
 	// SOCKS5 requires a valid BND.ADDR. net.Pipe's "pipe" address cannot be
 	// encoded as a SOCKS address, so expose a valid unspecified TCP endpoint.
@@ -126,7 +131,8 @@ type replayConn struct {
 
 func (c *replayConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
 
-func (m *Manager) serveTunnel(ctx context.Context, conn net.Conn, network, address string, upstream DialFunc) {
+func (d *Dialer) serveTunnel(ctx context.Context, conn net.Conn, network, address string) {
+	m := d.manager
 	probe := &helloConn{Conn: conn}
 	var hello *tls.ClientHelloInfo
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -158,7 +164,7 @@ func (m *Manager) serveTunnel(ctx context.Context, conn net.Conn, network, addre
 		if strings.ToLower(host) == Host || (hello != nil && strings.ToLower(hello.ServerName) == Host) {
 			m.bypassConnection(reason)
 		}
-		relay(ctx, replayed, network, address, upstream)
+		relay(ctx, replayed, network, address, d.upstream)
 		return
 	}
 	secure := tls.Server(replayed, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{*s.certificate}, NextProtos: []string{"http/1.1"}})
@@ -172,7 +178,7 @@ func (m *Manager) serveTunnel(ctx context.Context, conn net.Conn, network, addre
 		return
 	}
 	conn.SetDeadline(time.Time{})
-	m.serveHTTP(ctx, secure, network, address, upstream)
+	d.serveHTTP(ctx, secure, network, address)
 }
 
 func supportsHTTP1(protos []string) bool {

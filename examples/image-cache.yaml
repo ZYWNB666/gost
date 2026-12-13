@@ -4,6 +4,9 @@ enabled: false
 # Final image path: /images/YYYY-MM-DD_HH/<blob-id> (Beijing time, UTC+08:00).
 directory: /images
 ttl: 24h
+# Reuse idle HTTPS connections across eligible misses on the same direct proxy route.
+# Set false to limit reuse to the current client tunnel. Hot-reloadable.
+shareUpstreamConnections: true
 caCertFile: /etc/gost/certs/gost-ca.crt
 caKeyFile: /etc/gost/certs/gost-ca.key
 # Larger files still download normally, but are not cached.

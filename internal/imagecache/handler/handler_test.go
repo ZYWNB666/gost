@@ -131,6 +131,10 @@ func TestHTTPAndSOCKSShareCacheAndPreserveAuthentication(t *testing.T) {
 			t.Error("original signature removed")
 		}
 		w.Header().Set("Content-Type", "image/png")
+		if r.URL.Path != "/blobs/a.shared" {
+			io.WriteString(w, r.URL.RequestURI())
+			return
+		}
 		io.WriteString(w, "raw image bytes")
 	}))
 	origin.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
@@ -138,7 +142,7 @@ func TestHTTPAndSOCKSShareCacheAndPreserveAuthentication(t *testing.T) {
 	defer origin.Close()
 	router := &countingRouter{address: origin.Listener.Addr().String()}
 	cfgPath := filepath.Join(dir, "cache.yaml")
-	cfg := imagecache.Config{Enabled: true, Directory: filepath.Join(dir, "images"), TTL: "24h", CACertFile: filepath.Join(dir, "ca.crt"), CAKeyFile: filepath.Join(dir, "ca.key"), MaxFileSize: 1 << 20, StatsInterval: "1s"}
+	cfg := imagecache.Config{Enabled: true, Directory: filepath.Join(dir, "images"), TTL: "24h", CACertFile: filepath.Join(dir, "ca.crt"), CAKeyFile: filepath.Join(dir, "ca.key"), MaxFileSize: 1 << 20, StatsInterval: "1s", ShareUpstreamConnections: true}
 	data, _ := yaml.Marshal(cfg)
 	os.WriteFile(cfgPath, data, 0600)
 	opts := []coreHandler.Option{coreHandler.RouterOption(router), coreHandler.LoggerOption(xlogger.Nop()), coreHandler.AutherOption(engineAuth{})}
@@ -224,4 +228,57 @@ func TestHTTPAndSOCKSShareCacheAndPreserveAuthentication(t *testing.T) {
 	if requests.Load() != 1 || router.calls.Load() != 1 {
 		t.Fatalf("cache did not span proxy protocols: requests=%d dials=%d", requests.Load(), router.calls.Load())
 	}
+	if httpHandler.(*wrapped).direct != nil || socksHandler.(*wrapped).direct != nil {
+		t.Fatal("authenticated handlers must keep connections tunnel-local")
+	}
+	t.Run("direct miss pools", func(t *testing.T) {
+		testDirectMissPools(t, cfgPath, origin.Listener.Addr().String(), roots)
+	})
+}
+
+func testDirectMissPools(t *testing.T, cfgPath, address string, roots *x509.CertPool) {
+	// These services share an image index but must never share a dial path.
+	router := &countingRouter{address: address}
+	opts := []coreHandler.Option{coreHandler.RouterOption(router), coreHandler.LoggerOption(xlogger.Nop())}
+	httpHandler, socksHandler := NewHTTP(opts...), NewSOCKS5(opts...)
+	for _, h := range []coreHandler.Handler{httpHandler, socksHandler} {
+		if err := h.Init(metadata.NewMetadata(map[string]any{"imageCache.config": cfgPath})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	httpURL, _ := url.Parse("http://" + startProxy(t, httpHandler))
+	socksURL, _ := url.Parse("socks5h://" + startProxy(t, socksHandler))
+	get := func(proxyURL *url.URL, id string, bypass bool, wantDials int32) {
+		t.Helper()
+		// Each call establishes a fresh engine-side connection.
+		tr := &http.Transport{Proxy: http.ProxyURL(proxyURL), TLSClientConfig: &tls.Config{RootCAs: roots}, DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		client := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+		path := "/blobs/" + id + "?data=opaque&sig=" + id + "%2B&exp=2000000000"
+		req, err := http.NewRequest(http.MethodGet, "https://"+imagecache.Host+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bypass {
+			req.Header.Set("Authorization", "Bearer test")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != 200 || string(body) != path {
+			t.Fatalf("unexpected response for %s: status=%d body=%q err=%v", id, resp.StatusCode, body, err)
+		}
+		if got := router.calls.Load(); got != wantDials {
+			t.Fatalf("%s: got %d upstream dials, want %d", id, got, wantDials)
+		}
+	}
+	get(httpURL, "a.http1", false, 1)
+	get(httpURL, "a.http2", false, 1)
+	get(httpURL, "a.auth", true, 2)
+	get(socksURL, "a.socks1", false, 3)
+	get(socksURL, "a.socks2", false, 3)
+	get(httpURL, "a.http3", false, 3)
 }

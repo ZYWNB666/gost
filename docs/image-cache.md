@@ -13,7 +13,9 @@ flowchart LR
     CACHE --> INDEX["内存索引：完整 ID、路径、大小、修改时间"]
     INDEX -->|"有效命中"| READ["验证文件和元数据，从磁盘流式读取"]
     READ --> ENGINE
-    CACHE -->|"未命中或绕过：保留原始签名"| ORIGIN["blobproxy.moonshot.cn"]
+    CACHE -->|"未命中，保留原始签名"| ROUTE["同一代理服务优先复用符合条件的回源连接"]
+    ROUTE --> ORIGIN["blobproxy.moonshot.cn"]
+    CACHE -->|"绕过，使用当前隧道自己的连接"| ORIGIN
     ORIGIN --> STREAM["流式响应：逐块复制到引擎发送路径"]
     STREAM --> ENGINE
     STREAM -. "允许缓存时，同时复制字节" .-> BUFFER["受 maxMemorySize 限制的内存缓冲"]
@@ -82,6 +84,7 @@ handler:
 enabled: true
 directory: /images
 ttl: 24h
+shareUpstreamConnections: true
 caCertFile: /etc/gost/certs/gost-ca.crt
 caKeyFile: /etc/gost/certs/gost-ca.key
 maxFileSize: 33554432
@@ -99,6 +102,14 @@ logRequests: true
 相对文件路径以策略文件所在目录为基准。Docker/Kubernetes 应挂载策略文件的父目录，以便原子替换文件能被容器看见；Kubernetes `subPath` 文件挂载不会自动更新。
 
 多个代理服务引用同一份策略文件时，共享内存索引、缓冲额度、后台队列和文件发布锁。磁盘目录应为专用目录，由单个 GOST 进程管理。多个进程不会协调文件写入，也不会共享内存索引。
+
+### 未命中时复用回源连接
+
+`shareUpstreamConnections` 默认开启。引擎即使每次新建代理隧道，同一代理服务也可以复用到 `blobproxy.moonshot.cn:443` 的空闲 HTTPS 连接，减少 DNS、TCP 和 TLS 建连等待。每个代理服务最多保留 32 条空闲连接，空闲超时 60 秒。没有空闲连接时可以新建连接，32 不限制并发下载数。每个未命中请求仍单独发送自己的完整签名 URL，响应体和写盘缓冲按请求隔离。
+
+HTTP 与 SOCKS5 各自维护连接池。跨隧道复用只用于目标域名的普通 TCP 直连和符合缓存查询条件的未命中请求。按 IP 拨号、指定拨号选项、代理处理器启用认证、代理链、自定义解析器或主机映射、自动选择出口网卡，以及请求绕过缓存时，均保留原有的隧道内连接策略。缓存命中无需获取回源连接。
+
+要对比优化效果，可在新版 `image-cache.yaml` 中把 `shareUpstreamConnections` 临时改为 `false`。策略约 2 秒后生效，后续未命中回到仅隧道内复用，不中断已有下载。比较相近流量和图片大小下的连接复用率与未命中耗时。旧二进制无法识别该配置项，升级时可先保留原策略，回退旧版前应移除新增配置项。
 
 ## 内存缓冲、GC 与 OOM 边界
 
@@ -159,7 +170,7 @@ flowchart TD
     Q -- 是 --> K["按完整 ID 查询索引，不以 URL 到期时间决定命中"]
     K --> H{"索引存在、TTL 有效、图片和元数据可用？"}
     H -- 是 --> HIT["从磁盘流式读取并返回引擎"]
-    H -- 否 --> F["使用完整原始签名独立回源"]
+    H -- 否 --> F["使用完整原始签名独立回源，符合条件时复用空闲连接"]
     F --> STREAM["流式转发给引擎，响应不等待写盘"]
     F --> V{"响应状态和头部允许缓存？"}
     V -- 否 --> N["跳过缓存，正常转发继续"]
@@ -235,13 +246,15 @@ watch -n 1 cat /images/stats.json
 | `hits` / `misses` | 缓存查询命中 / 未命中次数 |
 | `bypass_requests` | 已解密但绕过缓存、直接回源的请求数，不计入命中率分母 |
 | `upstream_requests` | 已解密请求发起回源的次数，包含未命中和绕过 |
-| `upstream_errors` / `upstream_read_errors` | 获取上游响应失败 / 读取上游响应体失败次数；HTTP 错误状态本身不等于网络错误 |
+| `miss_connections` / `miss_reused_connections` | 未命中后获取回源连接的次数 / 其中拿到已使用过的连接的次数 |
+| `upstream_errors` / `upstream_canceled` | 收到回源响应头前失败的总次数 / 其中因请求上下文取消而失败的次数 |
+| `upstream_read_errors` | 收到响应头后读取上游响应体失败的次数 |
 | `cache_writes` / `duplicate_writes_skipped` | 成功提交新缓存 / 同 ID 已有有效缓存而丢弃重复下载的次数 |
 | `cache_queued` | 完整响应已成功交给后台写盘的次数，不代表已提交磁盘 |
 | `cache_memory_skipped` / `cache_queue_skipped` | 因缓冲内存额度不足 / 后台队列已满而跳过缓存的次数 |
 | `cache_write_errors` | 缓存写入或提交失败次数 |
 | `response_not_cacheable` / `incomplete_downloads` | 未命中回源后响应不符合缓存条件 / 缓存下载未完整结束次数 |
-| `cached_response_bytes` | 从缓存响应体中读取、供回传的字节数，不代表客户端确认收到的字节数 |
+| `cached_response_bytes` / `upstream_response_bytes` | 分别从缓存和上游 HTTP 响应体实际读出供转发的字节数 |
 | `bypass_connections` / `tls_handshake_errors` | 已确认目标域名的连接绕过次数 / 本地 TLS 握手失败次数 |
 
 TLS 透传时无法读取图片请求，因此连接统计独立于请求统计，不参与命中率计算。功能关闭且 SOCKS5 客户端已在本地将域名解析成 IP 时，代理无法确认目标域名，此类连接也不纳入目标连接统计。
@@ -254,6 +267,7 @@ TLS 透传时无法读取图片请求，因此连接统计独立于请求统计�
 | --- | --- |
 | `hit` / `miss` / `bypass` | 命中、未命中或请求绕过缓存 |
 | `upstream_response` | 回源响应状态、声明的长度及等待响应头的耗时 |
+| `upstream_error` / `upstream_read_error` | 收到响应头前失败 / 读取响应体失败。可按 `reason` 区分请求取消、超时、意外 EOF 等原因 |
 | `store_queued` | 完整响应已进入后台写盘队列，此时还不能保证缓存命中 |
 | `store` / `store_skipped` | 新缓存提交并登记索引完成，或因响应规则、大小/内存限制、队列已满、已有有效缓存而跳过提交 |
 | `store_failed` / `store_discarded` | 落盘失败或当前下载不再满足提交条件 |
@@ -281,7 +295,7 @@ metrics:
 
 首次升级此功能需要替换二进制并重启。新版本已修复主配置重载时首次开启 metrics 漏启用代理统计的问题；之后可用 `supervisorctl signal HUP gost-proxy` 重载主配置。主配置重载会重建代理服务和缓存管理器，可能中断正在传输的请求并重置缓存计数；`image-cache.yaml` 的每 2 秒策略热加载不重建服务，也不清零计数。
 
-抓取直接读取内存状态，不读取 `stats.json` 或扫描图片目录，不依赖 `statsInterval`、`logRequests`。HTTP/SOCKS5 引用同一个策略文件时只导出一份缓存统计。所有缓存指标只有一个业务标签 `cache`，值为策略文件绝对路径；`job`、`instance` 由采集端添加。图片 ID、签名 URL 和客户端地址均不加入缓存指标标签。缓存管理器退出时注销指标，重建后使用原标签重新计数。
+抓取直接读取内存状态，不读取 `stats.json` 或扫描图片目录，不依赖 `statsInterval`、`logRequests`。HTTP/SOCKS5 引用同一个策略文件时只导出一份缓存统计。所有缓存指标带有策略文件绝对路径标签 `cache`。响应耗时直方图还带有 `result="hit"` 或 `result="miss"`，桶上界用 `le` 表示。`job`、`instance` 由采集端添加。图片 ID、签名 URL 和客户端地址均不加入缓存指标标签。缓存管理器退出时注销指标，重建后使用原标签重新计数。
 
 ```bash
 curl --noproxy '*' -fsS http://127.0.0.1:9000/metrics | grep '^gost_image_cache_'
@@ -294,14 +308,17 @@ curl --noproxy '*' -fsS http://127.0.0.1:9000/metrics | grep '^gost_image_cache_
 | `hits_total` / `misses_total` / `lookups_total` | Counter | 命中、未命中、两者合计 |
 | `bypass_requests_total` / `bypass_connections_total` | Counter | 已解密请求绕过次数 / 目标 TLS 连接透传次数 |
 | `upstream_requests_total` | Counter | 回源次数，包含未命中和绕过 |
-| `upstream_errors_total` / `upstream_read_errors_total` | Counter | 建立回源请求失败 / 读取响应体失败；HTTP 403 等响应状态不计作网络错误 |
+| `miss_connections_total` / `miss_reused_connections_total` | Counter | 未命中回源获取连接的次数 / 其中复用连接的次数。连接获取失败不计，重试可能多次获取 |
+| `upstream_errors_total` / `upstream_read_errors_total` | Counter | 获取回源响应头失败（含取消） / 读取响应体失败。HTTP 403 等状态不计入这两项 |
+| `upstream_canceled_total` | Counter | `upstream_errors_total` 中由 `context.Canceled` 引起的次数，对应 `event=upstream_error reason=canceled` |
 | `tls_handshake_errors_total` | Counter | 本地 TLS 握手失败次数 |
 | `cache_queued_total` / `cache_writes_total` | Counter | 成功交给后台的任务数 / 新缓存提交成功次数 |
 | `duplicate_writes_skipped_total` | Counter | 已存在有效缓存而丢弃重复下载的次数 |
 | `cache_write_errors_total` | Counter | 写盘或提交失败次数 |
 | `cache_memory_skipped_total` / `cache_queue_skipped_total` | Counter | 缓冲额度不足 / 队列满而跳过缓存的次数 |
 | `response_not_cacheable_total` / `incomplete_downloads_total` | Counter | 响应不符合缓存条件 / 缓存下载未完整结束次数 |
-| `cached_response_bytes_total` | Counter | 从缓存读出供转发的字节数，不表示客户端已确认接收 |
+| `cached_response_bytes_total` / `upstream_response_bytes_total` | Counter | 从缓存 / 回源 HTTP 响应体读出的字节数 |
+| `response_duration_seconds` | Histogram | 按命中和未命中分别统计成功转发的响应耗时，导出 `_bucket`、`_count` 和 `_sum`，仅在 Prometheus 中提供 |
 | `enabled` / `active` | Gauge | 配置开关 / 当前具备缓存条件，值为 0 或 1 |
 | `indexed_files` | Gauge | 内存索引条目数，过期清理前可能暂含过期条目 |
 | `memory_limit_bytes` / `buffered_bytes` | Gauge | 当前图片缓冲额度 / 下载、排队及写盘合计占用的容量；不是进程 RSS |
@@ -315,6 +332,14 @@ GOST 通用的 `gost_service_requests_total` 按代理连接/handler 生命周�
 采集配置示例见 [`examples/prometheus-image-cache.yaml`](../examples/prometheus-image-cache.yaml)，可加入 Prometheus 或 vmagent 的 scrape 配置。面板文件 [`examples/grafana-image-cache.json`](../examples/grafana-image-cache.json) 可在 Grafana 导入后选择 Prometheus 数据源（也可指向 VictoriaMetrics），再依次选择 remote_cluster、job、instance、cache。所有面板均按 remote_cluster 筛选；集群多选或选择 All 时，每个集群分别聚合和显示。面板使用 Classic JSON 格式和 `$__rate_interval`，配置方式参考 [Grafana JSON model](https://grafana.com/docs/grafana/latest/visualizations/dashboards/build-dashboards/view-dashboard-json-model/) 与 [Prometheus 变量说明](https://grafana.com/docs/grafana/latest/datasources/prometheus/template-variables/)。
 
 面板默认集群为 beast04，应选择带 `remote_cluster` 标签的集中监控数据源。beast04 现有主 remote_write 的 write relabel 配置会加上 `remote_cluster="beast04"`，无需重复修改抓取配置；仅在 remote_write 阶段添加的标签不会出现在本地 Prometheus 原始样本中。
+
+### 图表口径
+
+- **命中响应耗时 / 未命中响应耗时** 各显示 P50、P75、P90、P95、P99，单位为毫秒。GOST 校验目标域名后、查缓存前开始计时，到代理读完整个响应体并正常完成下游写入调用为止。包含查找、读本地文件或回源、转发和下游写入等待，不含引擎到代理的建连与 TLS 握手，也不等待后台落盘。引擎实际收齐和解码时间需在引擎侧测量。
+- 仅计入参与缓存查询且完整转发的 HTTP 200。已知长度时还要与实际读取字节数一致。未命中后因响应策略或资源上限跳过存储的完整 200 仍计入。请求绕过、403、断流、下游写入报错和已知取消均排除在外。分位数根据窗口内各实例的直方图桶合并估算，无样本时留空。升级前没有这些桶，旧日志无法补出相同口径的历史分位数。
+- **缓存与回源响应体吞吐** 按实际读出的字节计算 B/s。回源包含未命中、解密后的 HTTP 绕过请求、非 200 的响应体以及中断前读到的字节，不含 HTTP 头部与 TLS 透传流量。两条曲线都无法证明客户端已收齐响应。
+- **未命中回源连接复用率** 按 `miss_reused_connections_total` 和 `miss_connections_total` 的窗口增速相除。统计包括隧道内和跨隧道复用，衡量的是获取到的连接中有多少已经用过，与图片缓存命中率相互独立。
+- **获取响应失败（含取消）** 与 **其中请求取消** 有包含关系，不能相加。取消表示 GOST 在收到回源响应头前观察到请求上下文取消，具体发起方需结合网关和引擎日志判断。面板用滑动窗口计算每秒速率，排查时从图上时间向前查看整个窗口的 `event=upstream_error` 日志。
 
 常用 PromQL（多个实例先分别 `rate` 再求和；实际使用时加 job/instance/cache 筛选）：
 
@@ -337,6 +362,14 @@ gost_image_cache_pending_writes
 
 # 每秒从缓存读取、供转发的字节数
 sum(rate(gost_image_cache_cached_response_bytes_total[5m]))
+
+# 每秒从回源 HTTP 响应体读取、供转发的字节数
+sum(rate(gost_image_cache_upstream_response_bytes_total[5m]))
+
+# 每个集群命中和未命中的 P95 响应耗时（毫秒），保留 result 分组
+1000 * histogram_quantile(0.95,
+  sum by (remote_cluster, result, le) (rate(gost_image_cache_response_duration_seconds_bucket[5m]))
+)
 
 # 最近 1 小时因内存不足跳过的次数
 sum(increase(gost_image_cache_cache_memory_skipped_total[1h]))

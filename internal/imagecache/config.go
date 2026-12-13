@@ -28,15 +28,16 @@ const (
 // Config lives in a separate file so changing cache policy does not restart
 // GOST listeners or interrupt established proxy connections.
 type Config struct {
-	Enabled       bool   `yaml:"enabled"`
-	Directory     string `yaml:"directory"`
-	TTL           string `yaml:"ttl"`
-	CACertFile    string `yaml:"caCertFile"`
-	CAKeyFile     string `yaml:"caKeyFile"`
-	MaxFileSize   int64  `yaml:"maxFileSize"`
-	MaxMemorySize int64  `yaml:"maxMemorySize,omitempty"`
-	StatsInterval string `yaml:"statsInterval"`
-	LogRequests   bool   `yaml:"logRequests"`
+	Enabled                  bool   `yaml:"enabled"`
+	Directory                string `yaml:"directory"`
+	TTL                      string `yaml:"ttl"`
+	CACertFile               string `yaml:"caCertFile"`
+	CAKeyFile                string `yaml:"caKeyFile"`
+	MaxFileSize              int64  `yaml:"maxFileSize"`
+	MaxMemorySize            int64  `yaml:"maxMemorySize,omitempty"`
+	StatsInterval            string `yaml:"statsInterval"`
+	LogRequests              bool   `yaml:"logRequests"`
+	ShareUpstreamConnections bool   `yaml:"shareUpstreamConnections"`
 }
 
 type snapshot struct {
@@ -102,7 +103,8 @@ func (m *Manager) Close() error {
 }
 
 func readConfig(path string) (Config, time.Duration, error) {
-	c := Config{Directory: "/images", TTL: "24h", MaxFileSize: defaultMaxFileSize, MaxMemorySize: defaultMaxMemorySize, StatsInterval: "5s", LogRequests: true}
+	c := Config{Directory: "/images", TTL: "24h", MaxFileSize: defaultMaxFileSize, MaxMemorySize: defaultMaxMemorySize,
+		StatsInterval: "5s", LogRequests: true, ShareUpstreamConnections: true}
 	f, err := os.Open(path)
 	if err != nil {
 		return c, 0, err
@@ -208,7 +210,8 @@ func (m *Manager) reload() {
 		m.bypassUntil.Store(0)
 	}
 	if cfg != old.config {
-		m.infof("image cache: policy loaded enabled=%t ttl=%s directory=%s statsInterval=%s logRequests=%t maxMemorySize=%d", cfg.Enabled, ttl, cfg.Directory, cfg.StatsInterval, cfg.LogRequests, cfg.MaxMemorySize)
+		m.infof("image cache: policy loaded enabled=%t ttl=%s directory=%s statsInterval=%s logRequests=%t maxMemorySize=%d shareUpstreamConnections=%t",
+			cfg.Enabled, ttl, cfg.Directory, cfg.StatsInterval, cfg.LogRequests, cfg.MaxMemorySize, cfg.ShareUpstreamConnections)
 	}
 	m.report(healthErr)
 }
