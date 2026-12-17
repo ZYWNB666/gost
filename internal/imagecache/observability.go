@@ -29,16 +29,21 @@ func (m *Manager) flushStats() {
 	bufferedBytes, pendingWrites := m.writer.usage()
 	data := struct {
 		statsSnapshot
-		Enabled       bool   `json:"enabled"`
-		Active        bool   `json:"active"`
-		BypassReason  string `json:"bypass_reason"`
-		Directory     string `json:"directory"`
-		TTL           string `json:"ttl"`
-		IndexedFiles  int    `json:"indexed_files"`
-		MemoryLimit   int64  `json:"memory_limit_bytes"`
-		BufferedBytes int64  `json:"buffered_bytes"`
-		PendingWrites int    `json:"pending_writes"`
-	}{m.stats.snapshot(), s.config.Enabled, reason == "", reason, s.config.Directory, s.config.TTL, count, s.config.MaxMemorySize, bufferedBytes, pendingWrites}
+		Enabled       bool     `json:"enabled"`
+		Active        bool     `json:"active"`
+		BypassReason  string   `json:"bypass_reason"`
+		Directory     string   `json:"directory"`
+		TTL           string   `json:"ttl"`
+		PinnedHours   []string `json:"pinned_hours"`
+		IndexedFiles  int      `json:"indexed_files"`
+		MemoryLimit   int64    `json:"memory_limit_bytes"`
+		BufferedBytes int64    `json:"buffered_bytes"`
+		PendingWrites int      `json:"pending_writes"`
+	}{
+		statsSnapshot: m.stats.snapshot(), Enabled: s.config.Enabled, Active: reason == "", BypassReason: reason,
+		Directory: s.config.Directory, TTL: s.config.TTL, PinnedHours: s.config.PinnedHours, IndexedFiles: count,
+		MemoryLimit: s.config.MaxMemorySize, BufferedBytes: bufferedBytes, PendingWrites: pendingWrites,
+	}
 	path := filepath.Join(s.config.Directory, "stats.json")
 	err := writeStatsFile(path, data)
 	message := ""

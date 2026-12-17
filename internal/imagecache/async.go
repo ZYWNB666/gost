@@ -26,11 +26,13 @@ type asyncWriter struct {
 }
 
 type cacheWriteJob struct {
-	id      string
-	store   *diskStore
-	header  http.Header
-	buffer  *memoryCapture
-	started time.Time
+	id               string
+	store            *diskStore
+	header           http.Header
+	buffer           *memoryCapture
+	started          time.Time
+	downloadDuration time.Duration
+	timings          *downloadTimings
 }
 
 func newAsyncWriter(m *Manager) *asyncWriter {
@@ -104,19 +106,24 @@ func (w *asyncWriter) persist(job *cacheWriteJob) {
 	c := job.store.capture(m.state.Load().config.MaxFileSize)
 	defer c.discard()
 	c.publishAllowed = allowed
+	c.downloadDuration = job.downloadDuration
+	c.timings = job.timings
 	for _, chunk := range job.buffer.chunks {
 		c.Write(chunk)
 		if c.failed != nil {
 			break
 		}
 	}
-	err := c.commit(job.id, job.header, m.state.Load().ttl)
+	err := c.commit(job.id, job.header)
 	switch {
 	case errors.Is(err, errPolicyChanged):
 		m.requestEvent("store_discarded", job.id, "policy_changed", 0, job.buffer.size, time.Since(job.started))
 	case errors.Is(err, errSizeLimit):
 		m.stats.add("response_not_cacheable", 1)
 		m.requestEvent("store_skipped", job.id, "size_limit", 200, job.buffer.size, time.Since(job.started))
+	case errors.Is(err, errMetadataSizeLimit):
+		m.stats.add("response_not_cacheable", 1)
+		m.requestEvent("store_skipped", job.id, "metadata_size_limit", 200, job.buffer.size, time.Since(job.started))
 	case err != nil:
 		m.stats.add("cache_write_errors", 1)
 		m.warnf("image cache: event=store_failed id=%s error=%v", job.id, err)

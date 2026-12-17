@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -52,18 +53,31 @@ func (engineAuth) Authenticate(_ context.Context, user, password string, _ ...au
 	return user, user == "engine" && password == "secret"
 }
 
-func proxyCA(t *testing.T, dir string) (*x509.CertPool, tls.Certificate) {
-	t.Helper()
+type integrationAuthority struct {
+	der []byte
+	key *ecdsa.PrivateKey
+}
+
+// crypto/x509 caches the system roots for the lifetime of the test process.
+// Keep that CA stable across -count runs, but recreate the files and leaf each time.
+var integrationCA = sync.OnceValues(func() (integrationAuthority, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		t.Fatal(err)
+		return integrationAuthority{}, err
 	}
 	now := time.Now()
 	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "integration CA"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(48 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	der, err := x509.CreateCertificate(rand.Reader, ca, ca, &key.PublicKey, key)
+	return integrationAuthority{der: der, key: key}, err
+})
+
+func proxyCA(t *testing.T, dir string) (*x509.CertPool, tls.Certificate) {
+	t.Helper()
+	root, err := integrationCA()
 	if err != nil {
 		t.Fatal(err)
 	}
+	der, key := root.der, root.key
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	pk, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
@@ -75,10 +89,11 @@ func proxyCA(t *testing.T, dir string) (*x509.CertPool, tls.Certificate) {
 	if err = os.WriteFile(filepath.Join(dir, "ca.key"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk}), 0600); err != nil {
 		t.Fatal(err)
 	}
-	ca, err = x509.ParseCertificate(der)
+	ca, err := x509.ParseCertificate(der)
 	if err != nil {
 		t.Fatal(err)
 	}
+	now := time.Now()
 	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), DNSNames: []string{imagecache.Host}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leaf, ca, &key.PublicKey, key)
 	if err != nil {

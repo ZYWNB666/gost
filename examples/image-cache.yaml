@@ -4,6 +4,9 @@ enabled: false
 # Final image path: /images/YYYY-MM-DD_HH/<blob-id> (Beijing time, UTC+08:00).
 directory: /images
 ttl: 24h
+# Exact Beijing hour directory names exempt from TTL. Remove a name to
+# apply the original file age again. Example: ["2026-12-16_16"].
+pinnedHours: []
 # Reuse idle HTTPS connections across eligible misses on the same direct proxy route.
 # Set false to limit reuse to the current client tunnel. Hot-reloadable.
 shareUpstreamConnections: true

@@ -87,7 +87,7 @@ func TestExpiredURLMissPreservesOriginRejection(t *testing.T) {
 			if calls != 2 {
 				t.Fatal("origin rejection was cached or stale image was reused")
 			}
-			if resp, hit := m.state.Load().store.lookup(id, 24*time.Hour, 1<<20); hit {
+			if resp, hit := m.state.Load().store.lookup(id, 1<<20); hit {
 				resp.Body.Close()
 				t.Fatal("rejected request left a usable cache entry")
 			}

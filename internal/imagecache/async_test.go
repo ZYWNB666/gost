@@ -48,7 +48,7 @@ func TestAsyncResponseDoesNotWaitForPublication(t *testing.T) {
 	store.mu.Unlock()
 	locked = false
 	waitForWrites(t, m)
-	r, hit := store.lookup("k3.async.bg_cb", time.Hour, 1<<20)
+	r, hit := store.lookup("k3.async.bg_cb", 1<<20)
 	if !hit {
 		t.Fatal("completed image was not indexed")
 	}
@@ -313,11 +313,11 @@ func TestAsyncCloseDrainsQueuedWrites(t *testing.T) {
 	if used, pending := m.writer.usage(); used != 0 || pending != 0 {
 		t.Fatal("shutdown leaked buffered data")
 	}
-	reopened, err := openStore(cfg.Directory)
+	reopened, err := openStore(cfg.Directory, 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, hit := reopened.lookup("a.shutdown", time.Hour, cfg.MaxFileSize)
+	r, hit := reopened.lookup("a.shutdown", cfg.MaxFileSize)
 	if !hit {
 		t.Fatal("completed image was not recoverable after shutdown")
 	}

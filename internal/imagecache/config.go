@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,16 +30,37 @@ const (
 // Config lives in a separate file so changing cache policy does not restart
 // GOST listeners or interrupt established proxy connections.
 type Config struct {
-	Enabled                  bool   `yaml:"enabled"`
-	Directory                string `yaml:"directory"`
-	TTL                      string `yaml:"ttl"`
-	CACertFile               string `yaml:"caCertFile"`
-	CAKeyFile                string `yaml:"caKeyFile"`
-	MaxFileSize              int64  `yaml:"maxFileSize"`
-	MaxMemorySize            int64  `yaml:"maxMemorySize,omitempty"`
-	StatsInterval            string `yaml:"statsInterval"`
-	LogRequests              bool   `yaml:"logRequests"`
-	ShareUpstreamConnections bool   `yaml:"shareUpstreamConnections"`
+	Enabled                  bool        `yaml:"enabled"`
+	Directory                string      `yaml:"directory"`
+	TTL                      string      `yaml:"ttl"`
+	PinnedHours              pinnedHours `yaml:"pinnedHours,omitempty"`
+	CACertFile               string      `yaml:"caCertFile"`
+	CAKeyFile                string      `yaml:"caKeyFile"`
+	MaxFileSize              int64       `yaml:"maxFileSize"`
+	MaxMemorySize            int64       `yaml:"maxMemorySize,omitempty"`
+	StatsInterval            string      `yaml:"statsInterval"`
+	LogRequests              bool        `yaml:"logRequests"`
+	ShareUpstreamConnections bool        `yaml:"shareUpstreamConnections"`
+}
+
+type pinnedHours []string
+
+// Check the raw sequence so a null entry cannot silently disappear and
+// accidentally release a previously protected hour on reload.
+func (hours *pinnedHours) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.SequenceNode {
+		return fmt.Errorf("image cache pinnedHours must be a list of hour directory names")
+	}
+	names := make([]string, len(node.Content))
+	for i, item := range node.Content {
+		if item.Kind != yaml.ScalarNode || item.ShortTag() != "!!str" || !isHourDirectory(item.Value) {
+			return fmt.Errorf("invalid image cache pinnedHours[%d]: expected an exact hour such as 2026-12-16_16", i)
+		}
+		names[i] = item.Value
+	}
+	slices.Sort(names)
+	*hours = slices.Compact(names)
+	return nil
 }
 
 type snapshot struct {
@@ -103,7 +126,7 @@ func (m *Manager) Close() error {
 }
 
 func readConfig(path string) (Config, time.Duration, error) {
-	c := Config{Directory: "/images", TTL: "24h", MaxFileSize: defaultMaxFileSize, MaxMemorySize: defaultMaxMemorySize,
+	c := Config{Directory: "/images", TTL: "24h", PinnedHours: pinnedHours{}, MaxFileSize: defaultMaxFileSize, MaxMemorySize: defaultMaxMemorySize,
 		StatsInterval: "5s", LogRequests: true, ShareUpstreamConnections: true}
 	f, err := os.Open(path)
 	if err != nil {
@@ -116,6 +139,32 @@ func readConfig(path string) (Config, time.Duration, error) {
 	}
 	if len(b) > 64<<10 {
 		return c, 0, fmt.Errorf("image cache config exceeds 64 KiB")
+	}
+	// yaml.v3 silently keeps scalar defaults for explicit nulls and can
+	// truncate floats into integers. Reject these before applying defaults.
+	var fields map[string]any
+	if err := yaml.Unmarshal(b, &fields); err != nil {
+		return c, 0, err
+	}
+	if len(fields) == 0 {
+		return c, 0, fmt.Errorf("image cache config must be a nonempty mapping")
+	}
+	for name, v := range fields {
+		if v == nil {
+			return c, 0, fmt.Errorf("image cache %s cannot be null", name)
+		}
+		switch name {
+		case "maxFileSize", "maxMemorySize":
+			switch v.(type) {
+			case int, int64, uint64:
+			default:
+				return c, 0, fmt.Errorf("image cache %s must be an integer", name)
+			}
+		case "directory", "caCertFile", "caKeyFile":
+			if _, ok := v.(string); !ok {
+				return c, 0, fmt.Errorf("image cache %s must be a string", name)
+			}
+		}
 	}
 	d := yaml.NewDecoder(bytes.NewReader(b))
 	d.KnownFields(true)
@@ -179,7 +228,7 @@ func (m *Manager) reload() {
 	if old.store != nil && old.config.Directory == cfg.Directory {
 		next.store = old.store
 	} else {
-		next.store, err = openStore(cfg.Directory)
+		next.store, err = openStore(cfg.Directory, ttl, cfg.PinnedHours...)
 		if err == nil {
 			m.infof("image cache: indexed %d files in %s", len(next.store.index), cfg.Directory)
 		}
@@ -205,13 +254,16 @@ func (m *Manager) reload() {
 			}
 		}
 	}
+	if next.store != nil && next.store == old.store && (ttl != old.ttl || !slices.Equal(cfg.PinnedHours, old.config.PinnedHours)) {
+		next.store.setRetention(ttl, cfg.PinnedHours)
+	}
 	m.state.Store(next)
 	if next.certHash != old.certHash {
 		m.bypassUntil.Store(0)
 	}
-	if cfg != old.config {
-		m.infof("image cache: policy loaded enabled=%t ttl=%s directory=%s statsInterval=%s logRequests=%t maxMemorySize=%d shareUpstreamConnections=%t",
-			cfg.Enabled, ttl, cfg.Directory, cfg.StatsInterval, cfg.LogRequests, cfg.MaxMemorySize, cfg.ShareUpstreamConnections)
+	if !reflect.DeepEqual(cfg, old.config) {
+		m.infof("image cache: policy loaded enabled=%t ttl=%s directory=%s statsInterval=%s logRequests=%t maxMemorySize=%d shareUpstreamConnections=%t pinnedHours=%v",
+			cfg.Enabled, ttl, cfg.Directory, cfg.StatsInterval, cfg.LogRequests, cfg.MaxMemorySize, cfg.ShareUpstreamConnections, cfg.PinnedHours)
 	}
 	m.report(healthErr)
 }
@@ -242,7 +294,7 @@ func (m *Manager) watch(ctx context.Context) {
 		case <-cleanup.C:
 			s := m.state.Load()
 			if s.store != nil {
-				s.store.expire(time.Now(), s.ttl)
+				s.store.expire(time.Now())
 			}
 		}
 	}

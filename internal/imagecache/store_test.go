@@ -1,6 +1,7 @@
 package imagecache
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,14 +23,14 @@ func storeImageAt(t *testing.T, s *diskStore, id, body string, stamp time.Time) 
 	t.Helper()
 	c := s.capture(1 << 20)
 	c.Write([]byte(body))
-	if err := c.commitWithClock(id, http.Header{"Content-Type": {"application/octet-stream"}}, 48*time.Hour, func() time.Time { return stamp }); err != nil {
+	if err := c.commitWithClock(id, http.Header{"Content-Type": {"application/octet-stream"}}, func() time.Time { return stamp }); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestHourlyRotationRestartAndExpiry(t *testing.T) {
 	dir := t.TempDir()
-	s, err := openStore(dir)
+	s, err := openStore(dir, 48*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +46,7 @@ func TestHourlyRotationRestartAndExpiry(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	restarted, err := openStore(dir)
+	restarted, err := openStore(dir, 48*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +54,7 @@ func TestHourlyRotationRestartAndExpiry(t *testing.T) {
 		t.Fatal("restart lost an hour's index")
 	}
 	for id, want := range map[string]string{"a.before": "before midnight", "a.after": "after midnight"} {
-		r, hit := restarted.lookup(id, 48*time.Hour, 1<<20)
+		r, hit := restarted.lookup(id, 1<<20)
 		if !hit {
 			t.Fatalf("miss after restart: %s", id)
 		}
@@ -64,21 +65,22 @@ func TestHourlyRotationRestartAndExpiry(t *testing.T) {
 		}
 	}
 	// Expiration uses the individual completion time, not the hour's start.
-	restarted.expire(before.Add(time.Hour), time.Hour)
+	restarted.setRetention(time.Hour, nil)
+	restarted.expire(before.Add(time.Hour))
 	if _, err := os.Stat(filepath.Join(dir, hourDirectory(before))); !os.IsNotExist(err) {
 		t.Fatalf("expired empty hour still present: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, hourDirectory(after), "a.after")); err != nil {
 		t.Fatalf("newer image removed early: %v", err)
 	}
-	restarted.expire(after.Add(time.Hour), time.Hour)
+	restarted.expire(after.Add(time.Hour))
 	if _, err := os.Stat(filepath.Join(dir, hourDirectory(after))); !os.IsNotExist(err) {
 		t.Fatalf("last expired hour still present: %v", err)
 	}
 }
 
 func TestDuplicateAcrossHoursKeepsFirstCompleteImage(t *testing.T) {
-	s, err := openStore(t.TempDir())
+	s, err := openStore(t.TempDir(), 48*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +101,7 @@ func TestDuplicateAcrossHoursKeepsFirstCompleteImage(t *testing.T) {
 }
 
 func TestConcurrentPublicationAcrossHours(t *testing.T) {
-	s, err := openStore(t.TempDir())
+	s, err := openStore(t.TempDir(), 48*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +109,7 @@ func TestConcurrentPublicationAcrossHours(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, 30)
 	start := make(chan struct{})
-	for i := 0; i < 30; i++ {
+	for i := 1; i <= 30; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -118,10 +120,11 @@ func TestConcurrentPublicationAcrossHours(t *testing.T) {
 			}
 			body := strings.Repeat(fmt.Sprintf("image-%d/", i), 1000)
 			c := s.capture(1 << 20)
+			c.downloadDuration = time.Duration(i) * time.Millisecond
 			c.Write([]byte(body))
 			header := make(http.Header)
 			header.Set("ETag", fmt.Sprint(i))
-			if err := c.commitWithClock("a.concurrent", header, 48*time.Hour, func() time.Time { return stamp }); err != nil {
+			if err := c.commitWithClock("a.concurrent", header, func() time.Time { return stamp }); err != nil {
 				errs <- err
 			}
 		}(i)
@@ -136,7 +139,7 @@ func TestConcurrentPublicationAcrossHours(t *testing.T) {
 	if err != nil || len(files) != 1 {
 		t.Fatalf("duplicate image files: %v %v", files, err)
 	}
-	r, hit := s.lookup("a.concurrent", 48*time.Hour, 1<<20)
+	r, hit := s.lookup("a.concurrent", 1<<20)
 	if !hit {
 		t.Fatal("concurrent publication produced invalid metadata")
 	}
@@ -146,10 +149,21 @@ func TestConcurrentPublicationAcrossHours(t *testing.T) {
 	if err != nil || string(b) != strings.Repeat("image-"+label+"/", 1000) {
 		t.Fatal("payload and metadata came from different downloads")
 	}
+	raw, err := os.ReadFile(metadataPath(files[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta fileMetadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(meta.DownloadDurationMS) != label {
+		t.Fatalf("image %s published another download's duration: %v ms", label, meta.DownloadDurationMS)
+	}
 }
 
 func TestLegacyFlatFilesRemainReadable(t *testing.T) {
-	s, err := openStore(t.TempDir())
+	s, err := openStore(t.TempDir(), 48*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,20 +176,26 @@ func TestLegacyFlatFilesRemainReadable(t *testing.T) {
 	if err := os.Rename(path, legacy); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(metadataPath(path), metadataPath(legacy)); err != nil {
-		t.Fatal(err)
-	}
-	restarted, err := openStore(s.dir)
+	// Older metadata has no download_duration_ms field.
+	info, err := os.Stat(legacy)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, hit := restarted.lookup("a.legacy", time.Hour, 1<<20)
+	raw := fmt.Sprintf(`{"size":%d,"modified":%d,"header":{"Content-Type":["image/webp"]}}`, info.Size(), info.ModTime().UnixNano())
+	if err := os.WriteFile(metadataPath(legacy), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := openStore(s.dir, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, hit := restarted.lookup("a.legacy", 1<<20)
 	if !hit {
 		t.Fatal("flat cache entry was not recovered")
 	}
 	defer r.Body.Close()
 	b, err := io.ReadAll(r.Body)
-	if err != nil || string(b) != "legacy image" {
+	if err != nil || string(b) != "legacy image" || r.Header.Get("Content-Type") != "image/webp" {
 		t.Fatalf("legacy payload: %q %v", b, err)
 	}
 }

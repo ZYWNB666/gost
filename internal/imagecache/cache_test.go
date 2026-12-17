@@ -30,9 +30,17 @@ type authority struct{ cert, key []byte }
 
 func newAuthority(t *testing.T, expired bool) authority {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ca, err := generateAuthority(expired)
 	if err != nil {
 		t.Fatal(err)
+	}
+	return ca
+}
+
+func generateAuthority(expired bool) (authority, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return authority{}, err
 	}
 	now := time.Now()
 	until := now.Add(48 * time.Hour)
@@ -42,13 +50,13 @@ func newAuthority(t *testing.T, expired bool) authority {
 	cert := &x509.Certificate{SerialNumber: big.NewInt(now.UnixNano()), Subject: pkix.Name{CommonName: "test CA"}, NotBefore: now.Add(-72 * time.Hour), NotAfter: until, IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
 	if err != nil {
-		t.Fatal(err)
+		return authority{}, err
 	}
 	pk, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
-		t.Fatal(err)
+		return authority{}, err
 	}
-	return authority{pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk})}
+	return authority{pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pk})}, nil
 }
 
 func writeConfig(t *testing.T, path string, cfg Config) {
@@ -293,7 +301,7 @@ func TestConcurrentDownloadsPublishOneCompleteFile(t *testing.T) {
 		t.Fatalf("expected independent downloads, got %d", calls.Load())
 	}
 	waitForWrites(t, m)
-	cached, hit := m.state.Load().store.lookup("a.concurrent", time.Hour, cfg.MaxFileSize)
+	cached, hit := m.state.Load().store.lookup("a.concurrent", cfg.MaxFileSize)
 	if !hit {
 		t.Fatal("no complete cache file was published")
 	}
@@ -451,14 +459,21 @@ func TestPartialAndOversizeBodiesAreNotStored(t *testing.T) {
 	buf := make([]byte, 2)
 	r.Body.Read(buf)
 	r.Body.Close()
-	if _, hit := m.state.Load().store.lookup("a.partial", time.Hour, 100); hit {
+	if _, hit := m.state.Load().store.lookup("a.partial", 100); hit {
 		t.Fatal("partial body cached")
 	}
 }
 
+// crypto/x509 loads system roots once per process, including across -count runs.
+// Only the origin CA is shared. Each run creates a fresh proxy CA and origin leaf.
+var testOriginCA = sync.OnceValues(func() (authority, error) { return generateAuthority(false) })
+
 func TestTLSCacheHitWithoutUpstreamAndFailOpen(t *testing.T) {
 	m, cfg, proxyCA := newTestManager(t)
-	originCA := newAuthority(t, false)
+	originCA, err := testOriginCA()
+	if err != nil {
+		t.Fatal(err)
+	}
 	originCert, _, err := makeCertificate(originCA.cert, originCA.key, time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -466,7 +481,9 @@ func TestTLSCacheHitWithoutUpstreamAndFailOpen(t *testing.T) {
 	// The production transport uses the OS trust store. Provide a real trusted
 	// test origin CA rather than disabling server certificate verification.
 	rootFile := filepath.Join(t.TempDir(), "roots.pem")
-	os.WriteFile(rootFile, originCA.cert, 0600)
+	if err := os.WriteFile(rootFile, originCA.cert, 0600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("SSL_CERT_FILE", rootFile)
 	t.Setenv("SSL_CERT_DIR", t.TempDir())
 	var requests, dials atomic.Int32
@@ -653,7 +670,7 @@ func BenchmarkRebuildIndex(b *testing.B) {
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		s, err := openStore(dir)
+		s, err := openStore(dir, 24*time.Hour)
 		if err != nil || len(s.index) != 10000 {
 			b.Fatalf("index: %v", err)
 		}

@@ -85,14 +85,14 @@ func TestOpaqueIDScanLeavesRootAuxiliaryFilesAndCleansOrphans(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s, err := openStore(dir)
+	s, err := openStore(dir, 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(s.index) != 0 {
 		t.Fatal("auxiliary files were indexed as images")
 	}
-	s.expire(time.Now().Add(2*time.Hour), time.Hour)
+	s.expire(time.Now().Add(2 * time.Hour))
 	for _, name := range []string{"stats.json", "operator-notes.txt"} {
 		if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(b) != "keep me" {
 			t.Fatalf("auxiliary file changed: %s: %q %v", name, b, err)
@@ -104,7 +104,7 @@ func TestOpaqueIDScanLeavesRootAuxiliaryFilesAndCleansOrphans(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	s, err = openStore(dir)
+	s, err = openStore(dir, 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}

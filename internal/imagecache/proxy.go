@@ -190,6 +190,12 @@ func responseCacheReason(resp *http.Response, max int64) string {
 	if resp.ContentLength > max {
 		return "size_limit"
 	}
+	// With only a connection close to frame an HTTP/1 body, a dropped
+	// connection can look exactly like successful EOF. Forward, never cache.
+	if resp.ProtoMajor == 1 && resp.ContentLength < 0 &&
+		(len(resp.TransferEncoding) != 1 || !strings.EqualFold(resp.TransferEncoding[0], "chunked")) {
+		return "response_unframed"
+	}
 	if len(resp.Trailer) > 0 {
 		return "response_trailers"
 	}
@@ -229,12 +235,13 @@ func (t *cachingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	eligible := reason == ""
 	upstream := t.upstream
 	var timing *responseTiming
+	var trace *downloadTrace
 	if !eligible {
 		m.stats.add("bypass_requests", 1)
 		m.requestEvent("bypass", id, reason, 0, 0, time.Since(started))
 	} else {
 		timing, _ = r.Context().Value(responseTimingKey{}).(*responseTiming)
-		resp, missReason := s.store.lookupReason(id, s.ttl, s.config.MaxFileSize)
+		resp, missReason := s.store.lookupReason(id, s.config.MaxFileSize)
 		if missReason == "" {
 			m.stats.add("hits", 1)
 			m.requestEvent("hit", id, "", resp.StatusCode, resp.ContentLength, time.Since(started))
@@ -249,19 +256,15 @@ func (t *cachingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		if t.shared != nil && s.config.ShareUpstreamConnections {
 			upstream = t.shared
 		}
-		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
-			if info.Reused {
-				m.stats.add("miss_reused_connections", 1)
-			} else {
-				m.stats.add("miss_connections", 1)
-			}
-		}}
-		r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace))
+		trace = new(downloadTrace)
+		r = r.WithContext(httptrace.WithClientTrace(r.Context(), trace.clientTrace(m.stats)))
 	}
 	// Misses download independently: a slow or failed request must not hold
 	// up another engine. The store arbitrates duplicate files at publication.
 	m.stats.add("upstream_requests", 1)
+	downloadStarted := time.Now()
 	resp, err := upstream.RoundTrip(r)
+	headersAt := time.Now()
 	if err != nil {
 		reason := errorReason(err)
 		if reason == "canceled" {
@@ -272,7 +275,7 @@ func (t *cachingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		m.warnf("image cache: event=upstream_error id=%s reason=%s error_type=%T duration_ms=%.3f", id, reason, err, float64(time.Since(started))/float64(time.Millisecond))
 		return nil, err
 	}
-	m.requestEvent("upstream_response", id, "", resp.StatusCode, resp.ContentLength, time.Since(started))
+	m.requestEvent("upstream_response", id, "", resp.StatusCode, resp.ContentLength, headersAt.Sub(started))
 	if resp.StatusCode != http.StatusOK {
 		timing = nil
 	}
@@ -286,27 +289,36 @@ func (t *cachingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		m.requestEvent("store_skipped", id, reason, resp.StatusCode, resp.ContentLength, time.Since(started))
 		return resp, nil
 	}
-	resp.Body = &captureBody{ReadCloser: resp.Body, buffer: &memoryCapture{writer: m.writer, max: s.config.MaxFileSize, expected: resp.ContentLength}, id: id,
-		header: resp.Header.Clone(), expected: resp.ContentLength, manager: m, store: s.store, started: started}
+	resp.Body = &captureBody{
+		ReadCloser: resp.Body, id: id, header: resp.Header.Clone(), expected: resp.ContentLength,
+		buffer:  &memoryCapture{writer: m.writer, max: s.config.MaxFileSize, expected: resp.ContentLength},
+		manager: m, store: s.store, started: started, downloadStarted: downloadStarted,
+		headersAt: headersAt, timings: trace.snapshot(downloadStarted, headersAt),
+	}
 	return resp, nil
 }
 
 type captureBody struct {
 	io.ReadCloser
-	buffer   *memoryCapture
-	id       string
-	header   http.Header
-	expected int64
-	manager  *Manager
-	store    *diskStore
-	mu       sync.Mutex // Protect capture state when Close interrupts a Read.
-	once     sync.Once
-	started  time.Time
-	received int64
+	buffer          *memoryCapture
+	id              string
+	header          http.Header
+	expected        int64
+	manager         *Manager
+	store           *diskStore
+	mu              sync.Mutex // Protect capture state when Close interrupts a Read.
+	once            sync.Once
+	started         time.Time
+	downloadStarted time.Time
+	headersAt       time.Time
+	timings         *downloadTimings
+	received        int64
 }
 
 func (b *captureBody) finish(complete bool) {
 	b.once.Do(func() {
+		// Freeze the duration at EOF, before the job can wait for a disk worker.
+		finishedAt := time.Now()
 		buffer := b.buffer
 		b.buffer = nil
 		queued := false
@@ -332,6 +344,11 @@ func (b *captureBody) finish(complete bool) {
 		if !complete || (b.expected >= 0 && b.received != b.expected) {
 			return
 		}
+		if buffer.size == 0 {
+			m.stats.add("response_not_cacheable", 1)
+			m.requestEvent("store_skipped", b.id, "empty_body", 200, 0, time.Since(b.started))
+			return
+		}
 		s := b.manager.active()
 		if s == nil || s.store != b.store || buffer.size > s.config.MaxFileSize {
 			m.requestEvent("store_discarded", b.id, "policy_changed", 0, b.received, time.Since(b.started))
@@ -346,7 +363,11 @@ func (b *captureBody) finish(complete bool) {
 			}
 		}
 		h.Set("Content-Length", strconv.FormatInt(buffer.size, 10))
-		job := &cacheWriteJob{id: b.id, store: b.store, header: h, buffer: buffer, started: b.started}
+		b.timings.ResponseBodyMS = milliseconds(finishedAt.Sub(b.headersAt))
+		job := &cacheWriteJob{
+			id: b.id, store: b.store, header: h, buffer: buffer,
+			started: b.started, downloadDuration: finishedAt.Sub(b.downloadStarted), timings: b.timings,
+		}
 		if reason := m.writer.enqueue(job); reason != "" {
 			if reason == "queue_full" {
 				m.stats.add("cache_queue_skipped", 1)
